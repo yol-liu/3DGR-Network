@@ -1,0 +1,69 @@
+# 3DGR-Network: Scheme A (FBP -> 3D UNet -> Gaussians)
+network: network
+
+experiment: L067_network
+
+# Data
+data_root: /opt/workspace/pyct/3DGR-CT/3DGR-Network/data
+precomputed_dir: /opt/workspace/pyct/3DGR-CT/3DGR-Network/data/precomputed
+cases:
+  - id: AAPM_L067
+    path: /opt/workspace/pyct/3DGR-CT/3DGR-Network/data/AAPM_L067.npz
+
+splits:
+  train: [AAPM_L067]
+  val: [AAPM_L067]
+
+# Volume / projection geometry (256 for batch training memory; use 512 for fine-tune)
+img_size: [80, 256, 256]
+num_proj: 20
+proj_size: [385, 1152]
+
+# Gaussians (Scheme A: fixed count for batch training)
+num_gaussian: 16384
+start: 0.15
+air_threshold: 0.05
+ini_sigma: 0.15
+xyz_offset_scale: 0.15
+
+# Network
+unet_base_ch: 16
+batch_size: 1
+num_workers: 0
+lr: 0.0001
+weight_decay: 0.00001
+num_epochs: 50
+
+# Loss weights
+lambda_proj: 1.0
+lambda_vol: 0.5
+lambda_tv: 0.01
+lambda_init: 0.5
+lambda_refined: 1.0
+
+gaussian_train_steps: 15
+val_gaussian_steps: 15
+do_density_control: true
+densify_from_iter: 2
+densify_until_iter: 15
+densification_interval: 5
+percent_dense: 0.01
+position_lr_init: 0.002
+position_lr_final: 0.000002
+position_lr_delay_mult: 0.01
+position_lr_max_steps: 30000
+intensity_lr: 0.05
+scaling_lr: 0.005
+rotation_lr: 0.001
+
+# Inference refine (optional, in infer_ct_recon.py --refine)
+refine_iters: 500
+tv_weight: 0.0
+max_gaussians: 100000
+max_grad: 1.0e-05
+min_intensity: 0.0001
+sigma_extent: 2
+
+display_image_num: 8
+use_wandb: false
+wandb_project: 3DGR-Network

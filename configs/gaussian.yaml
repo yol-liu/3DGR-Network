@@ -1,0 +1,33 @@
+# AAPM L067: aapm_3d_ct shape = (80, 512, 512)
+air_threshold: 0.05
+batch_size: 1
+data: L067_3d
+densification_interval: 100
+densify_from_iter: 0
+densify_until_iter: 15000
+display_image_num: 8
+do_density_control: true
+image_save_iter: 2000
+img_path: /opt/workspace/pyct/3DGR-CT/3DGR-CT/data/AAPM_L067.npz
+img_size:
+- 80      # z: 与 npz 切片数一致，data.py 取中心 80 层
+- 512     # x: 与 npz 原始分辨率一致，无需下采样
+- 512     # y
+ini_intensity: 0.25
+ini_sigma: 0.15
+start: 0.15
+low_reso_stage: 1000   # 前 5000 iter 半分辨率训练，降低显存、稳定收敛
+log_iter: 100
+max_gaussians: 300000
+max_grad: 1.0e-05
+max_iter: 15000
+min_intensity: 0.0001
+num_gaussian: 50000
+num_proj: 20           # 稀疏视角 CT 重建（半圈 20 视角）
+proj_size:
+- 769                   # 探测器尺寸，与 512 体素几何匹配
+- 2304
+sigma_extent: 2
+spatial_lr_scale: 1
+tv_weight: 0.0
+val_iter: 100

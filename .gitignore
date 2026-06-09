@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Training outputs
+outputs/
+wandb/
+
+# Data artifacts (large; regenerate via scripts)
+data/luna16_npz/
+data/luna16_precomputed*/
+data/precomputed/
+*.npz
+*.pt
+
+# Logs
+*.log
+nohup.out
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
