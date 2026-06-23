@@ -60,6 +60,7 @@ def convert_one(case, out_dir, img_size, num_slices, hu_min, hu_max, skip_existi
     np.savez_compressed(
         out_path,
         ct_volume=processed.astype(np.float32),
+        axis_order=np.array(['z', 'y', 'x']),
         subset=case['subset'],
         case_id=case['id'],
         source_mhd=case['mhd_path'],
@@ -75,7 +76,8 @@ def main():
     parser.add_argument('--luna_root', type=str, default='/data/LUNA16')
     parser.add_argument('--output_dir', type=str, default=os.path.join(ROOT, 'data/luna16_npz'))
     parser.add_argument('--manifest_path', type=str, default=os.path.join(ROOT, 'data/luna16_manifest.yaml'))
-    parser.add_argument('--img_size', type=int, nargs=3, default=[100, 128, 128])
+    parser.add_argument('--img_size', type=int, nargs=3, default=[100, 128, 128],
+                        help='Volume shape [z, y, x]')
     parser.add_argument('--num_slices', type=int, default=100, help='Center slices to extract before resize')
     parser.add_argument('--hu_min', type=float, default=-1000.0)
     parser.add_argument('--hu_max', type=float, default=400.0)

@@ -1,7 +1,7 @@
 experiment: luna16_network
 luna_root: /data/LUNA16
-data_root: /opt/workspace/pyct/3DGR-CT/3DGR-Network/data/luna16_npz
-precomputed_dir: /opt/workspace/pyct/3DGR-CT/3DGR-Network/data/luna16_precomputed_80
+data_root: /data/LUNA16/process_data/luna16_npz
+precomputed_dir: /data/LUNA16/process_data/luna16_precomputed
 img_size:
 - 100
 - 128

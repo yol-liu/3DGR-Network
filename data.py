@@ -23,9 +23,17 @@ def create_grid(h, w):
 
 
 def create_grid_3d(c, h, w):
-    grid_z, grid_y, grid_x = torch.meshgrid([torch.linspace(0, 1, steps=c), \
-                                            torch.linspace(0, 1, steps=h), \
-                                            torch.linspace(0, 1, steps=w)])
+    """
+    Normalized coordinates for volume [D, H, W] with layout [z, y, x].
+
+    meshgrid spans (c=Z, h=Y, w=X); last dim matches Gaussian xyz: [z, y, x].
+    """
+    grid_z, grid_y, grid_x = torch.meshgrid(
+        [torch.linspace(0, 1, steps=c),
+         torch.linspace(0, 1, steps=h),
+         torch.linspace(0, 1, steps=w)],
+        indexing='ij',
+    )
     grid = torch.stack([grid_z, grid_y, grid_x], dim=-1)
     return grid
 

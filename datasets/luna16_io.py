@@ -79,9 +79,9 @@ def preprocess_luna16_volume(volume, img_size, num_slices=None, hu_min=-1000.0, 
 
     Args:
         volume: [Z, Y, X] raw HU
-        img_size: [D, H, W]
+        img_size: [D, H, W] = [z, y, x]
     Returns:
-        np.ndarray [D, H, W] in [0, 1]
+        np.ndarray [D, H, W] in [0, 1], layout [z, y, x]
     """
     img_size = tuple(img_size)
     d, h, w = img_size
@@ -95,7 +95,8 @@ def preprocess_luna16_volume(volume, img_size, num_slices=None, hu_min=-1000.0, 
 
 def load_preprocessed_npz(npz_path, img_size=None):
     """
-    Load npz prepared by prepare_luna16.py -> torch volume [1, D, H, W, 1].
+    Load npz prepared by prepare_luna16.py -> torch volume [1, z, y, x, 1].
+
     Also supports legacy AAPM aapm_3d_ct npz with on-the-fly crop/resize.
     """
     data = np.load(npz_path)

@@ -1,141 +1,51 @@
 # 3DGR-Network on LUNA16
-
 # subset0-7: train | subset8: val | subset9: test
-
 # Prepare: python scripts/prepare_luna16.py
-
-# Precompute: raw sinogram + raw FBP (no projection normalization; GT volume in [0,1])
-#   python scripts/precompute_projections.py --config configs/predictor_luna16.yaml --force
-
+# Precompute: python scripts/precompute_projections.py --config configs/predictor_luna16.yaml --force
 # Train: python train_predictor.py --config configs/predictor_luna16.yaml
 
-
-
-network: network_2
-
+network: network_all_0620
 experiment: luna16_network
 
-
-
 luna_root: /data/LUNA16
-
 manifest_path: /opt/workspace/pyct/3DGR-CT/3DGR-Network/data/luna16_manifest.yaml
+data_root: /data/LUNA16/process_data/luna16_npz
+precomputed_dir: /data/LUNA16/process_data/luna16_precomputed
+vis_gaussian_max_per_epoch: 10
 
-data_root: /opt/workspace/pyct/3DGR-CT/3DGR-Network/data/luna16_npz
-precomputed_dir: /opt/workspace/pyct/3DGR-CT/3DGR-Network/data/luna16_precomputed_80
-
-
-
-# Center 100 slices, XY resized to 128 (see prepare_luna16.py)
-
-img_size: [100, 128, 128]
-
+img_size: [100, 128, 128]  # [z, y, x]
 num_slices: 100
-
 hu_window: [-1000, 400]
 
-
-
 num_proj: 80
-
 proj_size: [192, 576]
 
+num_gaussian: 204800
+gaussian_grid_size: [50, 64, 64]
+ini_sigma: 0.01
+ini_intensity: 0.04
+normalize_proj_loss: true
 
-
-num_gaussian: 200000
-
-start: 0.15
-
-air_threshold: 0.05
-
-ini_sigma: 0.15
-
-xyz_offset_scale: 0.15
-
-
-
-unet_base_ch: 16
-
-batch_size: 16
-micro_batch_size: 1  # 200k gaussians; grad accum 16 steps => effective batch 16
-
+batch_size: 1
 num_workers: 8
 
-lr: 0.0001
-
+lr: 0.00003
+lr_min: 0.000001
+cosine_lr: true
+grad_clip_norm: 1.0
 weight_decay: 0.00001
-
 num_epochs: 50
 
+tv_weight: 0.1
 
-
-lambda_proj: 1.0
-
-lambda_vol: 0.5
-
-lambda_tv: 0.01
-
-lambda_init: 0.5
-
-lambda_refined: 1.0
-
-
-
-# Per-batch Gaussian optimization (xyz + densify/prune); set 0 to disable
-
-gaussian_train_steps: 15
-
-val_gaussian_steps: 15
-
-do_density_control: false  # fixed 200k init; densify disabled to save VRAM
-
-tv_weight: 0.0
-
-max_gaussians: 200000
-
-max_grad: 1.0e-05
-
-min_intensity: 0.0001
-
-sigma_extent: 2
-
-percent_dense: 0.01
-
-
-
-position_lr_init: 0.002
-
-position_lr_final: 0.000002
-
-position_lr_delay_mult: 0.01
-
-position_lr_max_steps: 30000
-
-intensity_lr: 0.05
-
-scaling_lr: 0.005
-
-rotation_lr: 0.001
-
-
-
-refine_iters: 500
-
-
-
-display_image_num: 10
-
+display_image_num: 8
+vis_gaussians: true
+vis_gaussian_ellipsoid_topk: 200
 use_wandb: true
-
 wandb_project: 3DGR-Network-LUNA16
-
-
+wandb_log_every: 1
 
 splits:
-
   train: []
-
   val: []
-
   test: []
-

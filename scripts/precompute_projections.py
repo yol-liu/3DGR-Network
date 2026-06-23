@@ -3,7 +3,7 @@ Offline precompute sinogram / FBP / GT for each CT volume.
 
 Usage:
   python scripts/precompute_projections.py --config configs/predictor_luna16.yaml
-  python scripts/precompute_projections.py --config configs/predictor_luna16.yaml --split train
+  python scripts/precompute_projections.py --config configs/predictor_luna16.yaml --max_cases 8 --force
 """
 import os
 import sys
@@ -18,12 +18,16 @@ sys.path.insert(0, ROOT)
 from utils import get_config
 from data import create_grid_3d
 from ct_geometry_projector import ConeBeam3DProjector
-from datasets.ct_recon_dataset import load_and_preprocess_volume
+from datasets.ct_recon_dataset import (
+    load_and_preprocess_volume,
+    normalize_tensor_minmax,
+    tensor_value_range,
+)
 
 
 def volume_to_projector(volume):
-    """[B, z, x, y, 1] -> [B, x, y, z] for ConeBeam3DProjector (ODL layout)."""
-    return volume.transpose(1, 4).squeeze(1)
+    """[B, z, y, x, 1] -> [B, x, y, z] for ConeBeam3DProjector (ODL layout)."""
+    return volume.squeeze(-1).permute(0, 3, 2, 1)
 
 
 def load_config(config_path):
@@ -63,17 +67,33 @@ def precompute_one(npz_path, case_id, config, out_dir, device='cuda'):
 
     projector = ConeBeam3DProjector(img_size, config['proj_size'], config['num_proj'])
     sinogram_raw = projector.forward_project(volume_to_projector(volume))
-    sinogram = sinogram_raw
-    fbp = projector.backward_project(sinogram_raw)
-    fbp = fbp.unsqueeze(1).transpose(1, 4)
+    fbp_raw = projector.backward_project(sinogram_raw)
+    fbp_vol = fbp_raw.permute(0, 3, 2, 1).unsqueeze(1)
+
+    gt_volume = volume.squeeze(0)
+    sinogram = sinogram_raw.squeeze(0)
+
+    gt_min, gt_max = tensor_value_range(gt_volume)
+    sinogram_min, sinogram_max = tensor_value_range(sinogram)
+    fbp_min, fbp_max = tensor_value_range(fbp_vol)
+
+    fbp_norm = normalize_tensor_minmax(fbp_vol, fbp_min, fbp_max)
 
     grid = create_grid_3d(*img_size).unsqueeze(0)
 
     pack = {
-        'sinogram': sinogram.squeeze(0).cpu(),
-        'fbp': fbp.squeeze(0).permute(3, 0, 1, 2).cpu(),
-        'gt_volume': volume.squeeze(0).cpu(),
+        'sinogram': sinogram.cpu(),
+        'sinogram_min': sinogram_min,
+        'sinogram_max': sinogram_max,
+        'fbp': fbp_norm.squeeze(0).cpu(),
+        'fbp_min': fbp_min,
+        'fbp_max': fbp_max,
+        'fbp_normalized': True,
+        'gt_volume': gt_volume.cpu(),
+        'gt_volume_min': gt_min,
+        'gt_volume_max': gt_max,
         'grid': grid.squeeze(0).cpu(),
+        'axis_order': ['z', 'y', 'x'],
         'patient_id': case_id,
     }
     os.makedirs(out_dir, exist_ok=True)
@@ -90,6 +110,7 @@ def main():
     parser.add_argument('--precomputed_dir', type=str, default=None, help='override config precomputed_dir')
     parser.add_argument('--skip_existing', action='store_true', default=True)
     parser.add_argument('--force', action='store_true', help='overwrite existing .pt files')
+    parser.add_argument('--max_cases', type=int, default=None, help='only precompute first N cases')
     args = parser.parse_args()
     if args.force:
         args.skip_existing = False
@@ -99,6 +120,8 @@ def main():
     out_dir = args.precomputed_dir or config['precomputed_dir']
 
     cases = resolve_cases(config, split_filter=args.split)
+    if args.max_cases is not None:
+        cases = cases[: args.max_cases]
     print(f'Precomputing {len(cases)} cases -> {out_dir}')
 
     for case in cases:

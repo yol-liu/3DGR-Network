@@ -10,7 +10,7 @@ from datasets.luna16_io import load_preprocessed_npz
 
 
 def load_and_preprocess_volume(npz_path, img_size):
-    """Load npz volume -> torch [1, D, H, W, 1]. Supports LUNA16 ct_volume and AAPM aapm_3d_ct."""
+    """Load npz volume -> torch [1, z, y, x, 1]. Supports LUNA16 ct_volume and AAPM aapm_3d_ct."""
     return load_preprocessed_npz(npz_path, img_size=img_size)
 
 
@@ -22,12 +22,39 @@ def load_raw_sinogram(sinogram, stored_scale=0.0):
     return sinogram
 
 
+def tensor_value_range(tensor):
+    """Return scalar (min, max) for a tensor before normalization."""
+    t = tensor.detach().float()
+    return float(t.min()), float(t.max())
+
+
+def normalize_tensor_minmax(tensor, vmin, vmax, eps=1e-8):
+    """Map tensor to [0, 1] using stored min/max."""
+    return (tensor - vmin) / (vmax - vmin + eps)
+
+
+def denormalize_tensor_minmax(tensor, vmin, vmax, eps=1e-8):
+    """Restore tensor from [0, 1] min-max normalization."""
+    return tensor * (vmax - vmin + eps) + vmin
+
+
+def _normalize_fbp_shape(fbp):
+    """[1,1,z,y,x] or [1,z,y,x] -> [1,z,y,x] for network input."""
+    fbp = fbp.float()
+    if fbp.dim() == 5 and fbp.shape[0] == 1:
+        fbp = fbp.squeeze(0)
+    return fbp
+
+
 class CTReconDataset(Dataset):
     """
     Multi-patient CT dataset for 3DGR-Network training.
 
     Expects precomputed .pt files from scripts/precompute_projections.py:
         {case_id}.pt -> sinogram, fbp, gt_volume, grid, patient_id
+        Volume layout [z, y, x]; grid last dim [z, y, x]
+        Optional range metadata: sinogram_min/max, fbp_min/max, gt_volume_min/max
+        fbp is stored min-max normalized to [0, 1] when fbp_normalized=True
     """
 
     def __init__(self, precomputed_dir, split='train', split_lists=None):
@@ -57,7 +84,7 @@ class CTReconDataset(Dataset):
                 data['sinogram'].float(),
                 float(data.get('sinogram_scale', 0.0)),
             ),
-            'fbp': data['fbp'].float(),
+            'fbp': _normalize_fbp_shape(data['fbp']),
             'gt_volume': data['gt_volume'].float(),
             'grid': data['grid'].float(),
             'patient_id': data.get('patient_id', os.path.basename(self.files[idx])),

@@ -34,35 +34,9 @@ lr: 0.0001
 weight_decay: 0.00001
 num_epochs: 50
 
-# Loss weights
-lambda_proj: 1.0
-lambda_vol: 0.5
+# Loss weights (volume L1 + TV only)
 lambda_tv: 0.01
-lambda_init: 0.5
-lambda_refined: 1.0
-
-gaussian_train_steps: 15
-val_gaussian_steps: 15
-do_density_control: true
-densify_from_iter: 2
-densify_until_iter: 15
-densification_interval: 5
-percent_dense: 0.01
-position_lr_init: 0.002
-position_lr_final: 0.000002
-position_lr_delay_mult: 0.01
-position_lr_max_steps: 30000
-intensity_lr: 0.05
-scaling_lr: 0.005
-rotation_lr: 0.001
-
-# Inference refine (optional, in infer_ct_recon.py --refine)
-refine_iters: 500
-tv_weight: 0.0
-max_gaussians: 100000
-max_grad: 1.0e-05
-min_intensity: 0.0001
-sigma_extent: 2
+lambda_init: 1.0
 
 display_image_num: 8
 use_wandb: false

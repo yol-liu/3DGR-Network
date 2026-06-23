@@ -1,0 +1,57 @@
+# EDM-style 3DGR-Network on LUNA16
+# subset0-7: train | subset8: val | subset9: test
+# Prepare: python scripts/prepare_luna16.py
+# Precompute: python scripts/precompute_projections.py --config configs/predictor_edm_luna16.yaml --force
+# Train: python train_predictor_edm.py --config configs/predictor_edm_luna16.yaml
+
+network: network_edm
+experiment: luna16_edm
+
+luna_root: /data/LUNA16
+manifest_path: /opt/workspace/pyct/3DGR-CT/3DGR-Network/data/luna16_manifest.yaml
+data_root: /data/LUNA16/process_data/luna16_npz
+precomputed_dir: /data/LUNA16/process_data/luna16_precomputed
+vis_gaussian_max_per_epoch: 10
+
+img_size: [100, 128, 128]  # [z, y, x]
+num_slices: 100
+hu_window: [-1000, 400]
+
+num_proj: 80
+proj_size: [192, 576]
+
+num_gaussian: 204800
+gaussian_grid_size: [50, 64, 64]
+ini_sigma: 0.01
+ini_intensity: 0.04
+normalize_proj_loss: true
+
+batch_size: 1
+num_workers: 8
+
+lr: 0.00003
+lr_min: 0.00002
+cosine_lr: true
+grad_clip_norm: 1.0
+weight_decay: 0.00001
+num_epochs: 50
+
+tv_weight: 0.2
+
+# ── EDM 骨干超参 ──────────────────────────────────────────────────────
+edm_backbone_channels: 64
+edm_num_blocks: 2
+edm_channel_mult: [1, 2, 2]
+edm_dropout: 0.0
+
+display_image_num: 8
+vis_gaussians: true
+vis_gaussian_ellipsoid_topk: 200
+use_wandb: true
+wandb_project: 3DGR-Network-LUNA16-EDM
+wandb_log_every: 1
+
+splits:
+  train: []
+  val: []
+  test: []

@@ -329,20 +329,20 @@ class GaussianModel:
 
     
     def grid_sample(self, grid):
-        # grid: [batchsize, z, x, y, 3]
+        # grid: [batchsize, z, y, x, 3]
         grid_shape = grid.shape
         #intensity_grid = torch.empty(grid_shape, device="cuda")
         # expand dimensions for broadcasting
-        grid_expanded = grid.unsqueeze(-2)  # [batchsize, z, x, y, 1, 3]
+        grid_expanded = grid.unsqueeze(-2)  # [batchsize, z, y, x, 1, 3]
         intensity_grid = self.compute_intensity(self._xyz, grid_expanded, self.get_intensity, self.get_inv_covariance, self.get_scaling)
   
         return intensity_grid
 
     def compute_intensity(self, gaussian_centers, grid_point, intensity, inv_covariance, scaling):
-        # grid_point: [1, z, x, y, 1, 3]
-        z, x, y = grid_point.shape[1:4]
+        # grid_point: [1, z, y, x, 1, 3]
+        z, y, x = grid_point.shape[1:4]
         # Initialize intensity_grid outside the loop
-        intensity_grid = torch.zeros(1, z, x, y, 1, device='cuda', requires_grad=True)
+        intensity_grid = torch.zeros(1, z, y, x, 1, device='cuda', requires_grad=True)
 
         intensity_grid = compute_intensity(
             gaussian_centers.contiguous(),
@@ -364,16 +364,16 @@ class GaussianModel:
         Args:
             xyz: [N, 3] normalized coordinates
             intensity, scaling, rotation: activated tensors [N, C]
-            grid: [1, D, H, W, 3]
+            grid: [1, z, y, x, 3]
         Returns:
-            volume: [1, D, H, W, 1]
+            volume: [1, z, y, x, 1]
         """
         xyz, intensity, scaling, rotation = pack_gaussian_tensors(xyz, intensity, scaling, rotation)
         inv_cov = build_inv_covariance(scaling, rotation)
         grid_expanded = grid.unsqueeze(-2)
 
-        z, x, y = grid_expanded.shape[1:4]
-        intensity_grid = torch.zeros(1, z, x, y, 1, device=xyz.device, dtype=xyz.dtype)
+        z, y, x = grid_expanded.shape[1:4]
+        intensity_grid = torch.zeros(1, z, y, x, 1, device=xyz.device, dtype=xyz.dtype)
 
         intensity_grid = compute_intensity(
             xyz.contiguous(),

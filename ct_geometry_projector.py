@@ -9,7 +9,7 @@ from odl.contrib import torch as odl_torch
 class Initialization_ConeBeam:
     def __init__(self, image_size, num_proj, start_angle, proj_size, raw_reso=0.7):
         '''
-        image_size: [z, x, y], assume x = y for each slice image
+        image_size: [z, y, x], assume y = x for each slice image
         proj_size: [h, w]
         '''
         self.param = {}
@@ -22,8 +22,8 @@ class Initialization_ConeBeam:
         self.reso = 512. / image_size[1] * raw_reso
 
         ## Imaging object (reconstruction objective) with object center as origin
-        self.param['nx'] = image_size[1]
-        self.param['ny'] = image_size[2]
+        self.param['nx'] = image_size[2]
+        self.param['ny'] = image_size[1]
         self.param['nz'] = image_size[0]
         self.param['sx'] = self.param['nx']*self.reso
         self.param['sy'] = self.param['ny']*self.reso
@@ -165,6 +165,12 @@ class ConeBeam3DProjector():
         volume = self.fbp(projs)
 
         return volume
+
+    def to(self, device):
+        """将前向/反投影算子移至指定 device。"""
+        self.forward_projector = self.forward_projector.to(device)
+        self.fbp = self.fbp.to(device)
+        return self
 
 
 
