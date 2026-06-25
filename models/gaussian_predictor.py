@@ -1,4 +1,4 @@
-"""FBP 体 → 3D UNet → 稠密 Gaussian 参数预测（dec2 尺度 50×64×64）。"""
+"""FBP 体 → 3D UNet → 稠密 Gaussian 参数预测（dec0 enc1 或 dec2 半分辨率）。"""
 
 import torch
 import torch.nn as nn
@@ -28,20 +28,26 @@ class ConvBlock3d(nn.Module):
 
 class FBPUNet3D(nn.Module):
     """
-    3D UNet：enc1 全分辨率 → enc2/enc3/bottleneck 下采样 → dec1/dec2 上采样。
+    3D UNet：enc1 全分辨率 → enc2/enc3/bottleneck 下采样 → dec1/dec2/(dec0) 上采样。
 
-    输入 FBP [B, 1, z, y, x]，输出 dec2 特征 [B, 128, z/2, y/2, x/2]。
+    dec2 通道默认 256；可选 dec0 上采样至 enc1 全分辨率。
     """
 
-    def __init__(self, in_ch=1):
+    def __init__(self, in_ch=1, dec_channels=256, output_level='enc1'):
         super().__init__()
+        if output_level not in ('enc1', 'enc2'):
+            raise ValueError(f"output_level must be 'enc1' or 'enc2', got {output_level!r}")
+        self.output_level = output_level
+        self.dec_channels = dec_channels
+
         self.enc1 = ConvBlock3d(in_ch, 64)
         self.enc2 = ConvBlock3d(64, 128)
         self.enc3 = ConvBlock3d(128, 256)
         self.pool = nn.MaxPool3d(2)
         self.bottleneck = ConvBlock3d(256, 512)
         self.dec1 = ConvBlock3d(512 + 256, 256)
-        self.dec2 = ConvBlock3d(256 + 128, 128)
+        self.dec2 = ConvBlock3d(256 + 128, dec_channels)
+        self.dec0 = ConvBlock3d(dec_channels + 64, dec_channels)
 
     def forward(self, x):
         e1 = self.enc1(x)
@@ -54,13 +60,18 @@ class FBPUNet3D(nn.Module):
 
         d2 = F.interpolate(d1, size=e2.shape[2:], mode='trilinear', align_corners=True)
         d2 = self.dec2(torch.cat([d2, e2], dim=1))
-        return d2
+        if self.output_level == 'enc2':
+            return d2
+
+        d0 = F.interpolate(d2, size=e1.shape[2:], mode='trilinear', align_corners=True)
+        d0 = self.dec0(torch.cat([d0, e1], dim=1))
+        return d0
 
 
 class GaussianParamHead3d(nn.Module):
-    """1×1×1 卷积头：dec2 特征 → 11 维 Gaussian 参数。"""
+    """1×1×1 卷积头：UNet 特征 → 11 维 Gaussian 参数。"""
 
-    def __init__(self, in_ch=128, ini_sigma=0.01, ini_intensity=0.04):
+    def __init__(self, in_ch=256, ini_sigma=0.01, ini_intensity=0.04):
         super().__init__()
         self.conv = nn.Conv3d(in_ch, GAUSSIAN_PARAM_CHANNELS, 1)
         self._init_bias(ini_sigma, ini_intensity)
@@ -77,27 +88,55 @@ class GaussianParamHead3d(nn.Module):
         return self.conv(x)
 
 
+def gaussian_grid_for_output_level(img_size, output_level='enc1'):
+    """根据 UNet 输出尺度推导 Gaussian 网格大小。"""
+    if output_level == 'enc1':
+        return tuple(img_size)
+    if output_level == 'enc2':
+        return tuple(s // 2 for s in img_size)
+    raise ValueError(f"unknown output_level: {output_level!r}")
+
+
 class CTGaussianPredictor(nn.Module):
     """
-    FBP [B,1,z,y,x] → UNet → 50×64×64 个 Gaussian，各 11 维参数。
+    FBP [B,1,z,y,x] → UNet → 稠密 Gaussian，各 11 维参数。
 
-    输出 dict：xyz, intensity, scaling, rotation（展平为 N=204800）。
+    输出 dict：xyz, intensity, scaling, rotation。
     """
 
-    def __init__(self, ini_sigma=0.01, ini_intensity=0.04, gaussian_grid_size=(50, 64, 64)):
+    def __init__(
+        self,
+        ini_sigma=0.01,
+        ini_intensity=0.04,
+        gaussian_grid_size=(100, 128, 128),
+        unet_dec_channels=256,
+        unet_output_level='enc1',
+    ):
         super().__init__()
         self.gaussian_grid_size = tuple(gaussian_grid_size)
-        self.num_gaussians = int(self.gaussian_grid_size[0] * self.gaussian_grid_size[1] * self.gaussian_grid_size[2])
+        self.unet_output_level = unet_output_level
+        self.unet_dec_channels = unet_dec_channels
+        self.num_gaussians = int(
+            self.gaussian_grid_size[0] * self.gaussian_grid_size[1] * self.gaussian_grid_size[2]
+        )
         self.ini_sigma = ini_sigma
         self.ini_intensity = ini_intensity
-        self.unet = FBPUNet3D(in_ch=1)
-        self.head = GaussianParamHead3d(in_ch=128, ini_sigma=ini_sigma, ini_intensity=ini_intensity)
+        self.unet = FBPUNet3D(
+            in_ch=1,
+            dec_channels=unet_dec_channels,
+            output_level=unet_output_level,
+        )
+        self.head = GaussianParamHead3d(
+            in_ch=unet_dec_channels,
+            ini_sigma=ini_sigma,
+            ini_intensity=ini_intensity,
+        )
         self.register_buffer('_grid_xyz', self._build_grid_xyz(gaussian_grid_size), persistent=False)
         self.last_forward_metrics = {}
 
     @staticmethod
     def _build_grid_xyz(grid_size):
-        """dec2 网格中心归一化坐标 [N, 3]，顺序 [z, y, x]。"""
+        """网格中心归一化坐标 [N, 3]，顺序 [z, y, x]。"""
         d, h, w = grid_size
         zz = torch.linspace(0.0, 1.0, d)
         yy = torch.linspace(0.0, 1.0, h)
@@ -126,6 +165,11 @@ class CTGaussianPredictor(nn.Module):
         """
         del img_size
         feat = self.unet(fbp)
+        if tuple(feat.shape[2:]) != self.gaussian_grid_size:
+            raise RuntimeError(
+                f'UNet output {tuple(feat.shape[2:])} != gaussian_grid_size {self.gaussian_grid_size}. '
+                f'Check unet_output_level and config gaussian_grid_size.'
+            )
         raw = self.head(feat)
         raw = raw.permute(0, 2, 3, 4, 1).reshape(fbp.shape[0], -1, GAUSSIAN_PARAM_CHANNELS)
 
@@ -141,6 +185,11 @@ class CTGaussianPredictor(nn.Module):
                 'param/xyz_mean': xyz.mean().item(),
                 'param/intensity_mean': torch.sigmoid(raw[..., 3:4]).mean().item(),
                 'param/scaling_mean': torch.exp(raw[..., 4:7]).mean().item(),
-                'grid/size': f'{self.gaussian_grid_size[0]}x{self.gaussian_grid_size[1]}x{self.gaussian_grid_size[2]}',
+                'grid/size': (
+                    f'{self.gaussian_grid_size[0]}x'
+                    f'{self.gaussian_grid_size[1]}x'
+                    f'{self.gaussian_grid_size[2]}'
+                ),
+                'unet/output_level': self.unet_output_level,
             }
         return outputs

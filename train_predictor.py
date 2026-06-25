@@ -12,12 +12,13 @@ from utils import get_config, prepare_sub_folder, save_image_3d
 from ct_geometry_projector import ConeBeam3DProjector
 from datasets.ct_recon_dataset import CTReconDataset, collate_ct_batch
 from models.gaussian_model import GaussianModel
-from models.gaussian_predictor import CTGaussianPredictor
+from models.gaussian_predictor import CTGaussianPredictor, gaussian_grid_for_output_level
 from models.recon_utils import (
     compute_psnr_ssim,
+    ensure_volume_channels,
     get_loss_weights,
-    normalize_volume,
     tv_regularization,
+    volume_supervision_loss,
     volume_to_projector_input,
 )
 
@@ -60,12 +61,15 @@ def predict_volumes(predictor, fbp, grid, img_size):
     return volumes, pred_list
 
 
-def compute_losses(volumes, sinograms, projector, config):
-    """投影域 MSE + TV 正则（参考原版 3DGR-CT）。"""
-    tv_weight = get_loss_weights(config)['tv_weight']
+def compute_losses(volumes, sinograms, gt_volumes, projector, config):
+    """投影域 MSE + 体素 L1（与评估同域）+ TV 正则。"""
+    weights = get_loss_weights(config)
+    tv_weight = weights['tv_weight']
+    vol_weight = weights['vol_weight']
     normalize_proj = config.get('normalize_proj_loss', True)
     loss_proj = 0.0
     loss_proj_raw = 0.0
+    loss_vol = 0.0
     loss_tv = 0.0
 
     for b, vol in enumerate(volumes):
@@ -82,23 +86,29 @@ def compute_losses(volumes, sinograms, projector, config):
             loss_proj = loss_proj + F.mse_loss(proj_pred / scale, target / scale)
         else:
             loss_proj = loss_proj + mse_raw
+
+        gt_b = gt_volumes[b:b + 1]
+        loss_vol = loss_vol + volume_supervision_loss(vol, gt_b, config)
         loss_tv = loss_tv + tv_regularization(vol)
 
     n = max(len(volumes), 1)
     loss_proj = loss_proj / n
     loss_proj_raw = loss_proj_raw / n
+    loss_vol = loss_vol / n
     loss_tv = loss_tv / n
     proj_rmse = torch.sqrt(loss_proj_raw + 1e-10).item()
     proj_psnr = (-10 * torch.log10(loss_proj_raw + 1e-10)).item()
-    total = loss_proj + tv_weight * loss_tv
+    total = loss_proj + vol_weight * loss_vol + tv_weight * loss_tv
     loss_dict = {
         'loss': total.item(),
         'loss_proj': loss_proj.item(),
         'loss_proj_raw': loss_proj_raw.item(),
+        'loss_vol': loss_vol.item(),
         'proj_rmse': proj_rmse,
         'proj_psnr': proj_psnr,
         'loss_tv': loss_tv.item(),
         'tv_weight': tv_weight,
+        'vol_weight': vol_weight,
     }
     return total, loss_dict
 
@@ -131,7 +141,7 @@ def train_one_epoch(predictor, projector, loader, optimizer, config, device, epo
         init_volumes, pred_list = predict_volumes(predictor, fbp, grid, tuple(config['img_size']))
         param_metrics = predictor.last_forward_metrics
 
-        loss, loss_dict = compute_losses(init_volumes, sinogram, projector, config)
+        loss, loss_dict = compute_losses(init_volumes, sinogram, gt, projector, config)
         (loss / accum_steps).backward()
 
         n_batches += 1
@@ -143,7 +153,7 @@ def train_one_epoch(predictor, projector, loader, optimizer, config, device, epo
             optimizer.zero_grad(set_to_none=True)
 
         total_loss += loss.item()
-        num_gs = config['num_gaussian']
+        num_gs = predictor.num_gaussians if hasattr(predictor, 'num_gaussians') else config['num_gaussian']
         print(
             f'Epoch {epoch} batch {n_batches} | loss {loss.item():.4f} | '
             f'proj_rmse {loss_dict["proj_rmse"]:.2f} | proj_psnr {loss_dict["proj_psnr"]:.2f} dB | '
@@ -231,7 +241,7 @@ def save_reference_val_images(loader, config, device, image_directory):
             if os.path.isfile(gt_path) and os.path.isfile(fbp_path):
                 saved += 1
                 continue
-            psnr, ssim = compute_psnr_ssim(fbp_vol[b:b + 1], gt_b[b:b + 1])
+            psnr, ssim = compute_psnr_ssim(fbp_vol[b:b + 1], gt_b[b:b + 1], config)
             save_image_3d(gt_b[b:b + 1], slice_idx, gt_path)
             save_image_3d(fbp_vol[b:b + 1], slice_idx, fbp_path)
             print(f'Ref {pid[b]} | FBP PSNR {psnr:.2f} dB | SSIM {ssim:.4f}')
@@ -244,7 +254,10 @@ def log_pure_init_baseline(predictor, loader, config, device):
     predictor.eval()
     gt_ssims, fbp_ssims = [], []
     loss_weights = get_loss_weights(config)
-    print(f'Init baseline | loss weights tv={loss_weights["lambda_tv"]}')
+    print(
+        f'Init baseline | loss weights vol={loss_weights["vol_weight"]} '
+        f'tv={loss_weights["lambda_tv"]}'
+    )
 
     for _, fbp, gt, grid, pid in loader:
         fbp = fbp.to(device)
@@ -253,11 +266,9 @@ def log_pure_init_baseline(predictor, loader, config, device):
         init_volumes, _ = predict_volumes(predictor, fbp, grid, tuple(config['img_size']))
         fbp_vol = _fbp_to_volume(fbp)
         for b, vol in enumerate(init_volumes):
-            gt_b = gt[b:b + 1]
-            if gt_b.dim() == 4:
-                gt_b = gt_b.unsqueeze(-1)
-            _, ssim_gt = compute_psnr_ssim(vol, gt_b)
-            _, ssim_fbp = compute_psnr_ssim(vol, fbp_vol[b:b + 1])
+            gt_b = ensure_volume_channels(gt[b:b + 1])
+            _, ssim_gt = compute_psnr_ssim(vol, gt_b, config)
+            _, ssim_fbp = compute_psnr_ssim(vol, fbp_vol[b:b + 1], config)
             gt_ssims.append(ssim_gt)
             fbp_ssims.append(ssim_fbp)
             print(
@@ -287,10 +298,8 @@ def validate(predictor, loader, config, device, epoch, image_directory):
 
         init_volumes, _ = predict_volumes(predictor, fbp, grid, tuple(config['img_size']))
         for b, vol in enumerate(init_volumes):
-            gt_b = gt[b:b + 1]
-            if gt_b.dim() == 4:
-                gt_b = gt_b.unsqueeze(-1)
-            psnr, ssim = compute_psnr_ssim(vol, gt_b)
+            gt_b = ensure_volume_channels(gt[b:b + 1])
+            psnr, ssim = compute_psnr_ssim(vol, gt_b, config)
             psnrs.append(psnr)
             ssims.append(ssim)
             print(f'Val {pid[b]} | PSNR {psnr:.2f} dB | SSIM {ssim:.4f}')
@@ -336,15 +345,19 @@ def main():
 
     img_size = tuple(config['img_size'])
     projector = ConeBeam3DProjector(img_size, config['proj_size'], config['num_proj']).to(device)
+    unet_output_level = config.get('unet_output_level', 'enc1')
     gaussian_grid = config.get('gaussian_grid_size')
     if gaussian_grid is None:
-        gaussian_grid = [s // 2 for s in img_size]
+        gaussian_grid = list(gaussian_grid_for_output_level(img_size, unet_output_level))
 
     predictor = CTGaussianPredictor(
         ini_sigma=config.get('ini_sigma', 0.01),
         ini_intensity=config.get('ini_intensity', 0.04),
         gaussian_grid_size=tuple(gaussian_grid),
+        unet_dec_channels=int(config.get('unet_dec_channels', 256)),
+        unet_output_level=unet_output_level,
     ).to(device)
+    config['num_gaussian'] = predictor.num_gaussians
 
     optimizer = torch.optim.Adam(predictor.parameters(), lr=config['lr'], weight_decay=config.get('weight_decay', 0))
     scheduler = None

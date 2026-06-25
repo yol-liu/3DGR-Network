@@ -20,11 +20,14 @@ hu_window: [-1000, 400]
 num_proj: 80
 proj_size: [192, 576]
 
-num_gaussian: 204800
-gaussian_grid_size: [50, 64, 64]
-ini_sigma: 0.01
+num_gaussian: 1638400  # 100*128*128，与 enc1 输出一致
+gaussian_grid_size: [100, 128, 128]
+unet_dec_channels: 256
+unet_output_level: enc1  # enc2 为半分辨率 50×64×64，显存不足时可改回
+ini_sigma: 0.08
 ini_intensity: 0.04
 normalize_proj_loss: true
+volume_compare_mode: clamp  # pred/GT 均按 HU 窗 [0,1] 比较，不做 pred max 归一化
 
 batch_size: 1
 num_workers: 8
@@ -34,8 +37,9 @@ lr_min: 0.000001
 cosine_lr: true
 grad_clip_norm: 1.0
 weight_decay: 0.00001
-num_epochs: 50
+num_epochs: 30
 
+vol_weight: 1.0
 tv_weight: 0.1
 
 display_image_num: 8

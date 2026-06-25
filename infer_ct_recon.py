@@ -7,7 +7,7 @@ import numpy as np
 from utils import get_config, save_image_3d
 from data import create_grid_3d
 from ct_geometry_projector import ConeBeam3DProjector
-from models.gaussian_predictor import CTGaussianPredictor
+from models.gaussian_predictor import CTGaussianPredictor, gaussian_grid_for_output_level
 from models.gaussian_model import GaussianModel
 from models.recon_utils import compute_psnr_ssim, normalize_volume, volume_to_projector_input, fbp_to_volume_zyx
 from datasets.ct_recon_dataset import (
@@ -54,14 +54,17 @@ def main():
     img_size = tuple(config['img_size'])
 
     ckpt = torch.load(opts.checkpoint, map_location=device)
+    unet_output_level = config.get('unet_output_level', 'enc1')
     gaussian_grid = config.get('gaussian_grid_size')
     if gaussian_grid is None:
-        gaussian_grid = [s // 2 for s in img_size]
+        gaussian_grid = list(gaussian_grid_for_output_level(img_size, unet_output_level))
 
     predictor = CTGaussianPredictor(
         ini_sigma=config.get('ini_sigma', 0.01),
         ini_intensity=config.get('ini_intensity', 0.04),
         gaussian_grid_size=tuple(gaussian_grid),
+        unet_dec_channels=int(config.get('unet_dec_channels', 256)),
+        unet_output_level=unet_output_level,
     ).to(device)
     predictor.load_state_dict(ckpt['predictor'])
     predictor.eval()
