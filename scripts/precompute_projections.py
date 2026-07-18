@@ -1,5 +1,14 @@
 """
-Offline precompute sinogram / FBP / GT for each CT volume.
+离线预计算 CT 投影数据：sinogram / FBP / GT / grid。
+
+主要功能：
+  - 从 npz 体数据经 ConeBeam3DProjector 生成 sinogram 与 FBP
+  - 记录 min/max 范围，FBP min-max 归一化
+  - 保存 {case_id}.pt 供 CTReconDataset 与训练使用
+
+被调用方：
+  - 命令行: python scripts/precompute_projections.py --config configs/predictor_luna16.yaml
+  - 下游: train_predictor.py（CTReconDataset 读取 .pt）
 
 Usage:
   python scripts/precompute_projections.py --config configs/predictor_luna16.yaml
@@ -26,16 +35,33 @@ from datasets.ct_recon_dataset import (
 
 
 def volume_to_projector(volume):
-    """[B, z, y, x, 1] -> [B, x, y, z] for ConeBeam3DProjector (ODL layout)."""
+    """
+    将体数据 [B, z, y, x, 1] 转为 ConeBeam3DProjector 所需的 ODL 布局 [B, x, y, z]。
+
+    调用方: precompute_one
+    """
     return volume.squeeze(-1).permute(0, 3, 2, 1)
 
 
 def load_config(config_path):
+    """
+    从 YAML 加载配置字典。
+
+    调用方: main
+    """
     with open(config_path, 'r') as f:
         return yaml.load(f, Loader=yaml.FullLoader)
 
 
 def resolve_cases(config, split_filter=None):
+    """
+    从 manifest 或 data_root 解析待预计算病例列表。
+
+    Args:
+        split_filter: 逗号分隔的 split 名（如 'train,val'），None 表示全部
+
+    调用方: main
+    """
     if config.get('manifest_path') and os.path.isfile(config['manifest_path']):
         with open(config['manifest_path'], 'r') as f:
             manifest = yaml.load(f, Loader=yaml.FullLoader)
@@ -62,6 +88,13 @@ def resolve_cases(config, split_filter=None):
 
 
 def precompute_one(npz_path, case_id, config, out_dir, device='cuda'):
+    """
+    对单个 npz 病例执行正/反投影并保存 .pt 包。
+
+    保存字段: sinogram, fbp（归一化）, gt_volume, grid, patient_id 及 min/max 元数据。
+
+    调用方: main 批量循环
+    """
     img_size = tuple(config['img_size'])
     volume = load_and_preprocess_volume(npz_path, img_size).to(device)
 
@@ -104,6 +137,11 @@ def precompute_one(npz_path, case_id, config, out_dir, device='cuda'):
 
 
 def main():
+    """
+    批量预计算投影数据的主入口。
+
+    命令行: python scripts/precompute_projections.py --config configs/predictor_luna16.yaml
+    """
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=str, default=os.path.join(ROOT, 'configs/predictor.yaml'))
     parser.add_argument('--split', type=str, default=None, help='train,val,test or comma-separated')

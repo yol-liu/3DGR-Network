@@ -3,48 +3,52 @@
 # GRAPHDECO research group, https://team.inria.fr/graphdeco
 # All rights reserved.
 #
-# This software is free for non-commercial, research and evaluation use 
+# This software is free for non-commercial, research and evaluation use
 # under the terms of the LICENSE.md file.
 #
 # For inquiries contact  george.drettakis@inria.fr
 #
+"""
+gs_utils/general_utils.py — 3D Gaussian Splatting 通用数学工具（源自 GRAPHDECO/Inria）。
+
+主要功能:
+  - sigmoid 反函数、指数学习率调度
+  - 四元数 → 旋转矩阵、缩放-旋转合成、对称协方差压平
+
+被调用方:
+  - models/gaussian_model.py（inverse_sigmoid / get_expon_lr_func / build_rotation）
+  - models/gaussian_utils.py（build_rotation）
+"""
 
 import torch
-import sys
-from datetime import datetime
 import numpy as np
-import random
+
 
 def inverse_sigmoid(x):
+    """
+    sigmoid 的反函数：logit(x) = log(x / (1-x))。
+
+    调用方:
+        GaussianModel 初始化 intensity / 相关参数时（若使用）
+    """
     return torch.log(x/(1-x))
 
-def PILtoTorch(pil_image, resolution):
-    resized_image_PIL = pil_image.resize(resolution)
-    resized_image = torch.from_numpy(np.array(resized_image_PIL)) / 255.0
-    if len(resized_image.shape) == 3:
-        return resized_image.permute(2, 0, 1)
-    else:
-        return resized_image.unsqueeze(dim=-1).permute(2, 0, 1)
 
 def get_expon_lr_func(
     lr_init, lr_final, lr_delay_steps=0, lr_delay_mult=1.0, max_steps=1000000
 ):
     """
-    Copied from Plenoxels
+    构造连续指数衰减学习率函数（来自 Plenoxels / JaxNeRF 风格）。
 
-    Continuous learning rate decay function. Adapted from JaxNeRF
-    The returned rate is lr_init when step=0 and lr_final when step=max_steps, and
-    is log-linearly interpolated elsewhere (equivalent to exponential decay).
-    If lr_delay_steps>0 then the learning rate will be scaled by some smooth
-    function of lr_delay_mult, such that the initial learning rate is
-    lr_init*lr_delay_mult at the beginning of optimization but will be eased back
-    to the normal learning rate when steps>lr_delay_steps.
-    :param conf: config subtree 'lr' or similar
-    :param max_steps: int, the number of steps during optimization.
-    :return HoF which takes step as input
+    Returns:
+        helper(step) -> float 学习率
+
+    调用方:
+        GaussianModel.training_setup（xyz 位置学习率调度）
     """
 
     def helper(step):
+        """按全局 step 返回当前学习率。调用方: GaussianModel.update_learning_rate。"""
         if step < 0 or (lr_init == 0.0 and lr_final == 0.0):
             # Disable this parameter
             return 0.0
@@ -61,7 +65,14 @@ def get_expon_lr_func(
 
     return helper
 
+
 def strip_lowerdiag(L):
+    """
+    将下三角/协方差矩阵压成 6 维向量 [L00, L01, L02, L11, L12, L22]。
+
+    调用方:
+        strip_symmetric
+    """
     uncertainty = torch.zeros((L.shape[0], 6), dtype=torch.float, device="cuda")
 
     uncertainty[:, 0] = L[:, 0, 0]
@@ -72,10 +83,24 @@ def strip_lowerdiag(L):
     uncertainty[:, 5] = L[:, 2, 2]
     return uncertainty
 
+
 def strip_symmetric(sym):
+    """
+    对称协方差 → 6 维紧凑表示。
+
+    调用方:
+        经典 3DGS densify 路径；本仓库 LUNA16 predictor 主路径通常不直接调用
+    """
     return strip_lowerdiag(sym)
 
+
 def build_rotation(r):
+    """
+    单位四元数 [N,4]=(w,x,y,z) → 旋转矩阵 [N,3,3]。
+
+    调用方:
+        build_scaling_rotation、gaussian_utils.build_inv_covariance、GaussianModel
+    """
     norm = torch.sqrt(r[:,0]*r[:,0] + r[:,1]*r[:,1] + r[:,2]*r[:,2] + r[:,3]*r[:,3])
 
     q = r / norm[:, None]
@@ -98,7 +123,14 @@ def build_rotation(r):
     R[:, 2, 2] = 1 - 2 * (x*x + y*y)
     return R
 
+
 def build_scaling_rotation(s, r):
+    """
+    由缩放向量与四元数构造 L = R @ diag(s)，用于协方差分解。
+
+    调用方:
+        经典 3DGS get_covariance 路径；本仓库主路径多用 build_inv_covariance
+    """
     L = torch.zeros((s.shape[0], 3, 3), dtype=torch.float, device="cuda")
     R = build_rotation(r)
 
@@ -108,26 +140,3 @@ def build_scaling_rotation(s, r):
 
     L = R @ L
     return L
-
-def safe_state(silent):
-    old_f = sys.stdout
-    class F:
-        def __init__(self, silent):
-            self.silent = silent
-
-        def write(self, x):
-            if not self.silent:
-                if x.endswith("\n"):
-                    old_f.write(x.replace("\n", " [{}]\n".format(str(datetime.now().strftime("%d/%m %H:%M:%S")))))
-                else:
-                    old_f.write(x)
-
-        def flush(self):
-            old_f.flush()
-
-    sys.stdout = F(silent)
-
-    random.seed(0)
-    np.random.seed(0)
-    torch.manual_seed(0)
-    torch.cuda.set_device(torch.device("cuda:0"))

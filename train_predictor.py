@@ -1,3 +1,14 @@
+"""
+3DGR-Network 预测器训练入口。
+
+主要功能：
+  - 加载预计算 CT 数据（sinogram / FBP / GT / grid）
+  - 训练 CTGaussianPredictor：FBP → Gaussian 参数 → 体素化 → 投影/体素/TV 联合损失
+  - 验证 PSNR/SSIM，保存 checkpoint 与可视化（切片、Gaussian 点云）
+
+被调用方：
+  - 命令行直接运行: python train_predictor.py --config configs/predictor_luna16.yaml
+"""
 import os
 import argparse
 import shutil
@@ -9,7 +20,11 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from utils import get_config, prepare_sub_folder, save_image_3d
-from ct_geometry_projector import ConeBeam3DProjector
+from ct_geometry_projector import (
+    SparseFbpCache,
+    build_projector_for_train,
+    prepare_sparse_views,
+)
 from datasets.ct_recon_dataset import CTReconDataset, collate_ct_batch
 from models.gaussian_model import GaussianModel
 from models.gaussian_predictor import CTGaussianPredictor, gaussian_grid_for_output_level
@@ -29,6 +44,18 @@ except ImportError:
 
 
 def merge_manifest(config):
+    """
+    将 luna16_manifest.yaml 中的 splits、路径与尺寸合并进训练 config。
+
+    视角语义:
+      - configs/*.yaml ``num_proj`` → precompute 稠密视角数（保留 / precompute_num_proj）
+      - data/*_manifest.yaml ``num_views`` → 训练子采样视角数（config['num_views']）
+        （兼容：manifest 旧键 ``num_proj`` 视为 num_views）
+
+    调用方: main
+    """
+    config['precompute_num_proj'] = int(config['num_proj'])
+    config.setdefault('num_views', int(config['num_proj']))
     manifest_path = config.get('manifest_path')
     if not manifest_path or not os.path.isfile(manifest_path):
         return config
@@ -36,9 +63,14 @@ def merge_manifest(config):
         manifest = yaml.load(f, Loader=yaml.FullLoader)
     if manifest.get('splits'):
         config['splits'] = manifest['splits']
-    for key in ('data_root', 'precomputed_dir', 'img_size', 'proj_size', 'num_proj'):
+    for key in ('data_root', 'precomputed_dir', 'img_size', 'proj_size'):
         if manifest.get(key) is not None:
             config[key] = manifest[key]
+    # 训练视角数：优先 num_views，不覆盖 yaml 的 num_proj
+    if manifest.get('num_views') is not None:
+        config['num_views'] = int(manifest['num_views'])
+    elif manifest.get('num_proj') is not None:
+        config['num_views'] = int(manifest['num_proj'])
     for key in ('network', 'experiment'):
         if manifest.get(key) is not None and not config.get(key):
             config[key] = manifest[key]
@@ -46,6 +78,11 @@ def merge_manifest(config):
 
 
 def _voxelize_pred(pred, grid):
+    """
+    将单样本 Gaussian 预测体素化为 [1,z,y,x,1] 体。
+
+    调用方: predict_volumes
+    """
     g = grid.unsqueeze(0) if grid.dim() == 4 else grid
     return GaussianModel.voxelize(
         pred['xyz'], pred['intensity'], pred['scaling'], pred['rotation'], g,
@@ -53,6 +90,15 @@ def _voxelize_pred(pred, grid):
 
 
 def predict_volumes(predictor, fbp, grid, img_size):
+    """
+    批量预测 Gaussian 并体素化为重建体列表。
+
+    Returns:
+        volumes: list[Tensor] 各样本重建体
+        pred_list: list[dict] 原始 Gaussian 参数
+
+    调用方: train_one_epoch、validate、log_pure_init_baseline
+    """
     pred_list = predictor(fbp, img_size)
     volumes = []
     for b, pred in enumerate(pred_list):
@@ -62,8 +108,17 @@ def predict_volumes(predictor, fbp, grid, img_size):
 
 
 def compute_losses(volumes, sinograms, gt_volumes, projector, config):
-    """投影域 MSE + 体素 L1（与评估同域）+ TV 正则。"""
+    """
+    计算联合损失：投影域 MSE + 体素 L1 监督 + TV 正则。
+
+    Returns:
+        total: 加权总损失（可反传）
+        loss_dict: 各项损失与指标字典
+
+    调用方: train_one_epoch
+    """
     weights = get_loss_weights(config)
+    proj_weight = weights['proj_weight']
     tv_weight = weights['tv_weight']
     vol_weight = weights['vol_weight']
     normalize_proj = config.get('normalize_proj_loss', True)
@@ -82,8 +137,11 @@ def compute_losses(volumes, sinograms, gt_volumes, projector, config):
         loss_proj_raw = loss_proj_raw + mse_raw
 
         if normalize_proj:
-            scale = target.max().clamp(min=1e-6)
-            loss_proj = loss_proj + F.mse_loss(proj_pred / scale, target / scale)
+            target_scale = target.max().detach().clamp(min=1e-6)
+            pred_scale = proj_pred.max().detach().clamp(min=1e-6)
+            loss_proj = loss_proj + F.mse_loss(
+                proj_pred / pred_scale, target / target_scale,
+            )
         else:
             loss_proj = loss_proj + mse_raw
 
@@ -98,7 +156,7 @@ def compute_losses(volumes, sinograms, gt_volumes, projector, config):
     loss_tv = loss_tv / n
     proj_rmse = torch.sqrt(loss_proj_raw + 1e-10).item()
     proj_psnr = (-10 * torch.log10(loss_proj_raw + 1e-10)).item()
-    total = loss_proj + vol_weight * loss_vol + tv_weight * loss_tv
+    total = proj_weight * loss_proj + vol_weight * loss_vol + tv_weight * loss_tv
     loss_dict = {
         'loss': total.item(),
         'loss_proj': loss_proj.item(),
@@ -107,13 +165,19 @@ def compute_losses(volumes, sinograms, gt_volumes, projector, config):
         'proj_rmse': proj_rmse,
         'proj_psnr': proj_psnr,
         'loss_tv': loss_tv.item(),
+        'proj_weight': proj_weight,
         'tv_weight': tv_weight,
         'vol_weight': vol_weight,
     }
     return total, loss_dict
 
 
-def train_one_epoch(predictor, projector, loader, optimizer, config, device, epoch, gaussian_vis_dir=None, vis_saver=None):
+def train_one_epoch(predictor, projector, loader, optimizer, config, device, epoch, gaussian_vis_dir=None, vis_saver=None, fbp_cache=None):
+    """
+    训练一个 epoch：稀疏视角准备 → 前向 → 体素化 → 损失反传 → 可选可视化。
+
+    调用方: main 训练循环
+    """
     predictor.train()
     total_loss = 0.0
     n_batches = 0
@@ -137,6 +201,10 @@ def train_one_epoch(predictor, projector, loader, optimizer, config, device, epo
         fbp = fbp.to(device)
         gt = gt.to(device)
         grid = grid.to(device)
+        sinogram, fbp = prepare_sparse_views(
+            sinogram, fbp, projector, config,
+            patient_ids=pid, fbp_cache=fbp_cache,
+        )
 
         init_volumes, pred_list = predict_volumes(predictor, fbp, grid, tuple(config['img_size']))
         param_metrics = predictor.last_forward_metrics
@@ -206,6 +274,7 @@ def train_one_epoch(predictor, projector, loader, optimizer, config, device, epo
 
 
 def _val_slice_indices(config):
+    """计算验证/可视化用的 Z 轴切片索引。调用方: save_reference_val_images、validate。"""
     depth = config['img_size'][0]
     n = max(int(config.get('display_image_num', 10)), 1)
     step = max(depth // n, 1)
@@ -213,23 +282,36 @@ def _val_slice_indices(config):
 
 
 def _fbp_to_volume(fbp):
-    """[B, 1, z, y, x] -> [B, z, y, x, 1] for save_image_3d / metrics."""
+    """
+    将 FBP [B,1,z,y,x] 转为 [B,z,y,x,1]，供 save_image_3d 与指标计算。
+
+    调用方: save_reference_val_images、log_pure_init_baseline
+    """
     if fbp.dim() == 6 and fbp.shape[1] == 1:
         fbp = fbp.squeeze(1)
     return fbp.permute(0, 2, 3, 4, 1)
 
 
 @torch.no_grad()
-def save_reference_val_images(loader, config, device, image_directory):
-    """Save GT and FBP slice montages once (before training)."""
+def save_reference_val_images(loader, projector, config, device, image_directory, fbp_cache=None):
+    """
+    训练开始前一次性保存 GT 与（稀疏视角重算）FBP 切片拼图。
+
+    调用方: main
+    """
     slice_idx = _val_slice_indices(config)
     max_save = int(config.get('display_image_num', 10))
     saved = 0
     os.makedirs(image_directory, exist_ok=True)
 
-    for _, fbp, gt, _, pid in loader:
+    for sinogram, fbp, gt, _, pid in loader:
+        sinogram = sinogram.to(device)
         fbp = fbp.to(device)
         gt = gt.to(device)
+        sinogram, fbp = prepare_sparse_views(
+            sinogram, fbp, projector, config,
+            patient_ids=pid, fbp_cache=fbp_cache,
+        )
         gt_b = gt.unsqueeze(-1) if gt.dim() == 4 else gt
         fbp_vol = _fbp_to_volume(fbp)
         for b in range(gt_b.shape[0]):
@@ -249,20 +331,29 @@ def save_reference_val_images(loader, config, device, image_directory):
 
 
 @torch.no_grad()
-def log_pure_init_baseline(predictor, loader, config, device):
-    """Log voxelize-only SSIM (zero residual head) vs GT and FBP."""
+def log_pure_init_baseline(predictor, projector, loader, config, device, fbp_cache=None):
+    """
+    记录未训练预测器的体素化 SSIM 基线（vs GT 与 vs 稀疏 FBP）。
+
+    调用方: main（训练循环开始前）
+    """
     predictor.eval()
     gt_ssims, fbp_ssims = [], []
     loss_weights = get_loss_weights(config)
     print(
-        f'Init baseline | loss weights vol={loss_weights["vol_weight"]} '
-        f'tv={loss_weights["lambda_tv"]}'
+        f'Init baseline | loss weights proj={loss_weights["proj_weight"]} '
+        f'vol={loss_weights["vol_weight"]} tv={loss_weights["lambda_tv"]}'
     )
 
-    for _, fbp, gt, grid, pid in loader:
+    for sinogram, fbp, gt, grid, pid in loader:
+        sinogram = sinogram.to(device)
         fbp = fbp.to(device)
         gt = gt.to(device)
         grid = grid.to(device)
+        sinogram, fbp = prepare_sparse_views(
+            sinogram, fbp, projector, config,
+            patient_ids=pid, fbp_cache=fbp_cache,
+        )
         init_volumes, _ = predict_volumes(predictor, fbp, grid, tuple(config['img_size']))
         fbp_vol = _fbp_to_volume(fbp)
         for b, vol in enumerate(init_volumes):
@@ -283,7 +374,15 @@ def log_pure_init_baseline(predictor, loader, config, device):
 
 
 @torch.no_grad()
-def validate(predictor, loader, config, device, epoch, image_directory):
+def validate(predictor, projector, loader, config, device, epoch, image_directory, fbp_cache=None):
+    """
+    验证集评估 PSNR/SSIM 并保存重建切片图（使用稀疏视角 FBP）。
+
+    Returns:
+        (mean_psnr, mean_ssim)
+
+    调用方: main 每个 epoch 结束后
+    """
     predictor.eval()
     psnrs, ssims = [], []
     slice_idx = _val_slice_indices(config)
@@ -295,6 +394,10 @@ def validate(predictor, loader, config, device, epoch, image_directory):
         fbp = fbp.to(device)
         gt = gt.to(device)
         grid = grid.to(device)
+        sinogram, fbp = prepare_sparse_views(
+            sinogram, fbp, projector, config,
+            patient_ids=pid, fbp_cache=fbp_cache,
+        )
 
         init_volumes, _ = predict_volumes(predictor, fbp, grid, tuple(config['img_size']))
         for b, vol in enumerate(init_volumes):
@@ -319,8 +422,13 @@ def validate(predictor, loader, config, device, epoch, image_directory):
 
 
 def main():
+    """
+    训练主流程：加载 config → 构建模型/数据 → epoch 循环训练与验证 → 保存 checkpoint。
+
+    命令行入口: python train_predictor.py --config configs/predictor_luna16.yaml
+    """
     parser = argparse.ArgumentParser()
-    parser.add_argument('--config', type=str, default='configs/predictor.yaml')
+    parser.add_argument('--config', type=str, default='configs/predictor_luna16.yaml')
     parser.add_argument('--output_path', type=str, default='.')
     opts = parser.parse_args()
 
@@ -344,7 +452,19 @@ def main():
         wandb.init(project=config.get('wandb_project', '3DGR-Network'), config=config)
 
     img_size = tuple(config['img_size'])
-    projector = ConeBeam3DProjector(img_size, config['proj_size'], config['num_proj']).to(device)
+    n_full = int(config.get('precompute_num_proj', config['num_proj']))
+    n_train = int(config.get('num_views', config['num_proj']))
+    projector, view_idx = build_projector_for_train(
+        img_size, config['proj_size'], n_full, n_train,
+        view_indices=config.get('view_indices'),
+    )
+    projector = projector.to(device)
+    config['num_views'] = n_train
+    config['view_indices'] = view_idx.tolist()
+    print(
+        f'Views | precompute(num_proj)={n_full} train(num_views)={n_train} '
+        f'subsample_idx={config["view_indices"]}'
+    )
     unet_output_level = config.get('unet_output_level', 'enc1')
     gaussian_grid = config.get('gaussian_grid_size')
     if gaussian_grid is None:
@@ -384,17 +504,23 @@ def main():
         num_workers=0, collate_fn=collate_ct_batch,
     )
 
-    save_reference_val_images(val_loader, config, device, image_directory)
-    log_pure_init_baseline(predictor, val_loader, config, device)
+    fbp_cache = SparseFbpCache()
+    save_reference_val_images(
+        val_loader, projector, config, device, image_directory, fbp_cache=fbp_cache,
+    )
+    log_pure_init_baseline(
+        predictor, projector, val_loader, config, device, fbp_cache=fbp_cache,
+    )
 
     best_ssim = 0.0
     for epoch in range(1, config['num_epochs'] + 1):
         train_loss = train_one_epoch(
             predictor, projector, train_loader, optimizer, config, device, epoch,
-            gaussian_vis_dir, vis_saver,
+            gaussian_vis_dir, vis_saver, fbp_cache=fbp_cache,
         )
         val_psnr, val_ssim = validate(
-            predictor, val_loader, config, device, epoch, image_directory,
+            predictor, projector, val_loader, config, device, epoch, image_directory,
+            fbp_cache=fbp_cache,
         )
         current_lr = optimizer.param_groups[0]['lr']
         print(

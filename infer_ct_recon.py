@@ -1,3 +1,14 @@
+"""
+单病例 CT 重建推理脚本。
+
+主要功能：
+  - 加载训练好的 CTGaussianPredictor checkpoint
+  - 从预计算 .pt 或原始 npz 获取 sinogram / FBP / GT / grid
+  - Gaussian 体素化重建，计算 PSNR/SSIM 并保存体与切片图
+
+被调用方：
+  - 命令行: python infer_ct_recon.py --checkpoint ... --input ...
+"""
 import os
 import argparse
 
@@ -19,6 +30,14 @@ from datasets.ct_recon_dataset import (
 
 
 def load_precomputed_or_build(npz_path, config, device):
+    """
+    优先加载预计算 .pt；不存在则从 npz 在线投影生成 sinogram/FBP/grid。
+
+    Returns:
+        sinogram, fbp, gt_volume, grid（均已去掉 batch 维或适配推理）
+
+    调用方: main（输入为 npz 时）
+    """
     case_id = os.path.splitext(os.path.basename(npz_path))[0]
     pt_path = os.path.join(config['precomputed_dir'], f'{case_id}.pt')
     if os.path.isfile(pt_path):
@@ -42,6 +61,11 @@ def load_precomputed_or_build(npz_path, config, device):
 
 
 def main():
+    """
+    推理主流程：加载模型 → 读取输入 → 预测 Gaussian → 体素化 → 评估并保存。
+
+    命令行入口: python infer_ct_recon.py --checkpoint ... --input ...
+    """
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=str, default='configs/predictor.yaml')
     parser.add_argument('--checkpoint', type=str, required=True)

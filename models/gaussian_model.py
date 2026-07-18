@@ -1,3 +1,16 @@
+"""
+3D Gaussian 体素模型：参数管理、密化/剪枝与可微体素化。
+
+主要功能：
+  - 存储/激活 xyz、强度、尺度、旋转等 Gaussian 参数
+  - 从 FBP 梯度采样初始化 Gaussian 点云（传统 3DGR 路径）
+  - 在 3D 网格上累加 Gaussian 强度（grid_sample / voxelize）
+  - 训练期 densify/prune 与优化器状态管理
+
+被调用方：
+  - train_predictor.py（GaussianModel.voxelize 将预测参数体素化为重建体）
+  - infer_ct_recon.py（GaussianModel.voxelize 推理重建）
+"""
 import torch
 import numpy as np
 from gs_utils.general_utils import inverse_sigmoid, get_expon_lr_func, build_rotation
@@ -16,8 +29,30 @@ from models.gaussian_utils import build_inv_covariance, pack_gaussian_tensors
 
 
 class GaussianModel:
+    """
+    3D Gaussian 场景表示，用于 CT 体素重建。
+
+    主要属性（nn.Parameter）:
+      - _xyz: 归一化中心坐标 [N, 3]
+      - _scaling: log 尺度 [N, 3]
+      - _rotation: 四元数旋转 [N, 4]
+      - _intensity: logit 强度 [N, 1]
+      - optimizer: Adam 优化器（传统训练路径）
+      - spatial_lr_scale: 位置学习率空间缩放
+
+    主要方法:
+      - create_from_fbp: 从 FBP 梯度采样初始化
+      - voxelize: 静态可微体素化（网络训练/推理主路径）
+      - grid_sample / compute_intensity: 在网格上累加 Gaussian 贡献
+      - densify_and_prune 系列: 训练期自适应增删点
+
+    被调用方:
+      - train_predictor._voxelize_pred → GaussianModel.voxelize
+      - infer_ct_recon.main → GaussianModel.voxelize
+    """
 
     def setup_functions(self):
+        """注册激活函数与协方差构建函数。调用方: __init__。"""
         def build_covariance_from_scaling_rotation(scaling, scaling_modifier, rotation):
             L = build_scaling_rotation(scaling_modifier * scaling, rotation)
             actual_covariance = L @ L.transpose(1, 2)
@@ -36,6 +71,7 @@ class GaussianModel:
     
 
     def __init__(self):
+        """初始化空 Gaussian 集合与激活函数。调用方: 按需实例化（voxelize 为静态方法，可不实例化）。"""
         self._xyz = torch.empty(0)
         self._scaling = torch.empty(0)
         self._rotation = torch.empty(0)
@@ -46,6 +82,11 @@ class GaussianModel:
         self.setup_functions()
 
     def capture(self):
+        """
+        序列化模型状态（参数 + 优化器 + spatial_lr_scale）。
+
+        调用方: 传统 3DGR 训练 checkpoint 保存（若启用）
+        """
         return (
             self._xyz,
             self._scaling,
@@ -56,6 +97,11 @@ class GaussianModel:
         )
     
     def restore(self, model_args, training_args):
+        """
+        从 capture 恢复模型并重建优化器。
+
+        调用方: 传统 3DGR 训练 checkpoint 加载（若启用）
+        """
         (
         self._xyz, 
         self._scaling,
@@ -68,26 +114,32 @@ class GaussianModel:
 
     @property
     def get_scaling(self):
+        """激活后的尺度 exp(_scaling)。调用方: 协方差/密化/剪枝逻辑。"""
         return self._scaling_activation(self._scaling)
     
     @property
     def get_rotation(self):
+        """归一化后的旋转四元数。调用方: 协方差/体素化。"""
         return self.rotation_activation(self._rotation)
     
     @property
     def get_xyz(self):
+        """Gaussian 中心坐标。调用方: grid_sample、密化。"""
         return self._xyz
     
     @property
     def get_intensity(self):
+        """sigmoid 激活后的强度。调用方: grid_sample、剪枝。"""
         return self.intensity_activation(self._intensity)
     
     @property
     def get_covariance(self, scaling_modifier=1):
+        """由尺度与旋转构建协方差矩阵。调用方: 传统渲染/分析路径。"""
         return self.covariance_activation(self.get_scaling, scaling_modifier, self.get_rotation)
 
     @property
     def get_inv_covariance(self, scaling_modifier=1):
+        """逆协方差，供 intensity 累加 CUDA 核使用。调用方: grid_sample、compute_intensity。"""
         scaling = self.get_scaling
         rotation = self.get_rotation
         scaling_inv_squared = 1.0 / (scaling * scaling_modifier) ** 2
@@ -100,6 +152,15 @@ class GaussianModel:
     def create_from_fbp(self, fbp_image, air_threshold=0.05, ini_intensity=0.04, ini_sigma=0.01, spatial_lr_scale=1, num_samples=150000, 
                                 start = 0.15,
                                 ):
+        """
+        从 FBP 体梯度幅值 Top-K 采样初始化 Gaussian 点云（传统 3DGR 初始化）。
+
+        Args:
+            fbp_image: [B, D, H, W, 1] 归一化 FBP
+            num_samples: 采样 Gaussian 数量
+
+        调用方: 传统 per-scene 3DGR 优化流程（非 Network 预测器主路径）
+        """
         self.spatial_lr_scale = spatial_lr_scale
         bs, D, H, W, _ = fbp_image.shape 
         start = int(start * D * H * W)
@@ -157,6 +218,11 @@ class GaussianModel:
     
     
     def training_setup(self, training_args):
+        """
+        配置 Adam 优化器与各参数组学习率调度。
+
+        调用方: restore、传统 3DGR 训练入口
+        """
         self.percent_dense = training_args.percent_dense
 
         l = [
@@ -174,7 +240,11 @@ class GaussianModel:
 
 
     def update_learning_rate(self, iteration):
-        ''' Learning rate scheduling per step '''
+        """
+        按迭代步更新 xyz 位置学习率（指数衰减调度）。
+
+        调用方: 传统 3DGR 训练循环
+        """
         for param_group in self.optimizer.param_groups:
             if param_group["name"] == "xyz":
                 lr = self.xyz_scheduler_args(iteration)
@@ -182,6 +252,11 @@ class GaussianModel:
                 return lr
 
     def construct_list_of_attributes(self):
+        """
+        构建 PLY 导出属性名列表。
+
+        调用方: PLY 保存流程（若启用）
+        """
         l = ['x', 'y', 'z', 'nx', 'ny', 'nz']
         l.append('intensity')
         for i in range(self._scaling.shape[1]):
@@ -192,6 +267,11 @@ class GaussianModel:
 
 
     def replace_tensor_to_optimizer(self, tensor, name):
+        """
+        替换优化器中某参数组张量并重置 Adam 动量。
+
+        调用方: 参数替换/密化内部逻辑
+        """
         optimizable_tensors = {}
         for group in self.optimizer.param_groups:
             if group["name"] == name:
@@ -207,6 +287,7 @@ class GaussianModel:
         return optimizable_tensors
 
     def _prune_optimizer(self, mask):
+        """按 mask 剪枝优化器参数与动量状态。调用方: prune_points。"""
         optimizable_tensors = {}
         for group in self.optimizer.param_groups:
             stored_state = self.optimizer.state.get(group['params'][0], None)
@@ -225,6 +306,11 @@ class GaussianModel:
         return optimizable_tensors
 
     def prune_points(self, mask):
+        """
+        删除 mask 为 True 的 Gaussian 点并同步优化器。
+
+        调用方: densify_and_split、densify_and_prune
+        """
         valid_points_mask = ~mask
         optimizable_tensors = self._prune_optimizer(valid_points_mask)
 
@@ -236,6 +322,11 @@ class GaussianModel:
 
 
     def cat_tensors_to_optimizer(self, tensors_dict):
+        """
+        向优化器各参数组追加新 Gaussian 并扩展 Adam 状态。
+
+        调用方: densification_postfix
+        """
         optimizable_tensors = {}
         for group in self.optimizer.param_groups:
             assert len(group["params"]) == 1
@@ -257,6 +348,11 @@ class GaussianModel:
         return optimizable_tensors
 
     def densification_postfix(self, new_xyz, new_intensities, new_scaling, new_rotation):
+        """
+        密化后追加新点并更新内部参数引用。
+
+        调用方: densify_and_split、densify_and_clone
+        """
         d = {"xyz": new_xyz,
         "intensity": new_intensities,
         "scaling": new_scaling,
@@ -271,6 +367,11 @@ class GaussianModel:
 
 
     def densify_and_split(self, grads, grad_threshold, scene_extent, N=2):
+        """
+        对大尺度高梯度点分裂为 N 个子 Gaussian 并剪除原点。
+
+        调用方: densify_and_prune（传统 3DGR 训练）
+        """
         n_init_points = self.get_xyz.shape[0]
         # Extract points that satisfy the gradient condition
         padded_grad = torch.zeros((n_init_points), device="cuda")
@@ -294,6 +395,11 @@ class GaussianModel:
         self.prune_points(prune_filter)
 
     def densify_and_clone(self, grads, grad_threshold, scene_extent):
+        """
+        对小尺度高梯度点克隆副本（强度减半）。
+
+        调用方: densify_and_prune（传统 3DGR 训练）
+        """
         # Extract points that satisfy the gradient condition
         selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
         selected_pts_mask = torch.logical_and(selected_pts_mask,
@@ -312,6 +418,11 @@ class GaussianModel:
         self.densification_postfix(new_xyz, new_intensity, new_scaling, new_rotation)
 
     def densify_and_prune(self, max_grad, min_intensity, sigma_extent):
+        """
+        一轮密化（clone + split）后按强度/尺度阈值剪枝。
+
+        调用方: 传统 3DGR 训练循环
+        """
         grads = torch.norm(self._xyz.grad, dim=-1, keepdim=True)
 
         self.densify_and_clone(grads, max_grad, sigma_extent)
@@ -329,6 +440,14 @@ class GaussianModel:
 
     
     def grid_sample(self, grid):
+        """
+        在指定 3D 网格上累加当前 Gaussian 的强度场。
+
+        Args:
+            grid: [batchsize, z, y, x, 3] 归一化采样坐标
+
+        调用方: 传统 3DGR 前向渲染/重建
+        """
         # grid: [batchsize, z, y, x, 3]
         grid_shape = grid.shape
         #intensity_grid = torch.empty(grid_shape, device="cuda")
@@ -339,6 +458,14 @@ class GaussianModel:
         return intensity_grid
 
     def compute_intensity(self, gaussian_centers, grid_point, intensity, inv_covariance, scaling):
+        """
+        调用 CUDA 核在 grid_point 处累加各 Gaussian 强度贡献。
+
+        Args:
+            grid_point: [1, z, y, x, 1, 3]
+
+        调用方: grid_sample、voxelize
+        """
         # grid_point: [1, z, y, x, 1, 3]
         z, y, x = grid_point.shape[1:4]
         # Initialize intensity_grid outside the loop
@@ -359,14 +486,18 @@ class GaussianModel:
     @staticmethod
     def voxelize(xyz, intensity, scaling, rotation, grid):
         """
-        Differentiable voxelization for network training (no nn.Parameter).
+        可微体素化：将预测/给定的 Gaussian 参数累加到 3D 网格（无需 nn.Parameter）。
 
         Args:
-            xyz: [N, 3] normalized coordinates
-            intensity, scaling, rotation: activated tensors [N, C]
-            grid: [1, z, y, x, 3]
+            xyz: [N, 3] 归一化坐标
+            intensity, scaling, rotation: 激活前或激活后张量 [N, C]
+            grid: [1, z, y, x, 3] 体素中心坐标
         Returns:
-            volume: [1, z, y, x, 1]
+            volume: [1, z, y, x, 1] 重建体
+
+        调用方:
+          - train_predictor._voxelize_pred / predict_volumes
+          - infer_ct_recon.main
         """
         xyz, intensity, scaling, rotation = pack_gaussian_tensors(xyz, intensity, scaling, rotation)
         inv_cov = build_inv_covariance(scaling, rotation)
@@ -384,24 +515,3 @@ class GaussianModel:
             intensity_grid.contiguous(),
         )
         return intensity_grid
-
-    def create_from_network(self, pred_dict, spatial_lr_scale=1, trainable=True):
-        """Initialize Gaussians from network predictions."""
-        self.spatial_lr_scale = spatial_lr_scale
-        xyz = pred_dict['xyz']
-        intensity = pred_dict['intensity']
-        scaling = pred_dict['scaling']
-        rotation = pred_dict['rotation']
-
-        if trainable:
-            self._xyz = nn.Parameter(xyz.requires_grad_(True))
-            self._intensity = nn.Parameter(intensity.requires_grad_(True))
-            self._scaling = nn.Parameter(scaling.requires_grad_(True))
-            self._rotation = nn.Parameter(rotation.requires_grad_(True))
-        else:
-            self._xyz = xyz
-            self._intensity = intensity
-            self._scaling = scaling
-            self._rotation = rotation
-
-

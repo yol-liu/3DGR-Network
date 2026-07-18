@@ -8,15 +8,15 @@ manifest_path: /opt/workspace/pyct/3DGR-CT/3DGR-Network/data/luna16_manifest_tes
 data_root: /opt/workspace/pyct/3DGR-CT/3DGR-Network/data/luna16_npz
 precomputed_dir: /opt/workspace/pyct/3DGR-CT/3DGR-Network/data/luna16_precomputed_test8
 
-img_size: [100, 128, 128]  # [z, y, x]
-num_slices: 100
+img_size: [256, 256, 256]  # [z, y, x]
+num_slices: 256
 hu_window: [-1000, 400]
 
-num_proj: 80
-proj_size: [192, 576]
+num_proj: 80  # precompute 稠密视角；训练子集见 manifest.num_views
+proj_size: [384, 1152]  # 相对 128³ 的 [192,576] 按 2× 缩放
 
-num_gaussian: 1638400
-gaussian_grid_size: [100, 128, 128]  # enc1 全分辨率，100*128*128
+num_gaussian: 16777216
+gaussian_grid_size: [256, 256, 256]  # enc1 全分辨率，256*256*256
 unet_dec_channels: 256
 unet_output_level: enc1
 ini_sigma: 0.01

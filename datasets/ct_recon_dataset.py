@@ -1,3 +1,16 @@
+"""
+CT 重建训练/推理数据集与批处理工具。
+
+主要功能：
+  - 加载 scripts/precompute_projections.py 预计算的 .pt 样本
+  - 提供 sinogram / FBP / GT 体 / 3D 网格等张量工具函数
+  - PyTorch Dataset 与 collate 函数供 DataLoader 使用
+
+被调用方：
+  - train_predictor.py（CTReconDataset、collate_ct_batch）
+  - infer_ct_recon.py（load_and_preprocess_volume 等工具函数）
+  - scripts/precompute_projections.py（load_and_preprocess_volume 等）
+"""
 import os
 import glob
 import numpy as np
@@ -10,12 +23,26 @@ from datasets.luna16_io import load_preprocessed_npz
 
 
 def load_and_preprocess_volume(npz_path, img_size):
-    """Load npz volume -> torch [1, z, y, x, 1]. Supports LUNA16 ct_volume and AAPM aapm_3d_ct."""
+    """
+    从 npz 加载体数据，返回 torch [1, z, y, x, 1]。
+
+    支持 LUNA16 ct_volume 与 AAPM aapm_3d_ct 两种格式。
+
+    调用方:
+      - scripts/precompute_projections.precompute_one
+      - infer_ct_recon.load_precomputed_or_build（无预计算 .pt 时在线构建）
+    """
     return load_preprocessed_npz(npz_path, img_size=img_size)
 
 
 def load_raw_sinogram(sinogram, stored_scale=0.0):
-    """Return raw (unnormalized) sinogram; undo legacy precompute that stored sinogram/scale."""
+    """
+    还原未归一化的 sinogram；兼容旧版预计算将 sinogram/scale 存储的做法。
+
+    调用方:
+      - CTReconDataset.__getitem__
+      - infer_ct_recon.load_precomputed_or_build、main
+    """
     scale = float(stored_scale)
     if scale > 0 and sinogram.max() <= 1.01:
         return sinogram * scale
@@ -23,23 +50,30 @@ def load_raw_sinogram(sinogram, stored_scale=0.0):
 
 
 def tensor_value_range(tensor):
-    """Return scalar (min, max) for a tensor before normalization."""
+    """
+    返回张量的标量 (min, max)，用于 min-max 归一化前记录范围。
+
+    调用方: scripts/precompute_projections.precompute_one、infer_ct_recon.load_precomputed_or_build
+    """
     t = tensor.detach().float()
     return float(t.min()), float(t.max())
 
 
 def normalize_tensor_minmax(tensor, vmin, vmax, eps=1e-8):
-    """Map tensor to [0, 1] using stored min/max."""
+    """
+    用给定 min/max 将张量线性映射到 [0, 1]。
+
+    调用方: scripts/precompute_projections.precompute_one、infer_ct_recon.load_precomputed_or_build
+    """
     return (tensor - vmin) / (vmax - vmin + eps)
 
 
-def denormalize_tensor_minmax(tensor, vmin, vmax, eps=1e-8):
-    """Restore tensor from [0, 1] min-max normalization."""
-    return tensor * (vmax - vmin + eps) + vmin
-
-
 def _normalize_fbp_shape(fbp):
-    """[1,1,z,y,x] or [1,z,y,x] -> [1,z,y,x] for network input."""
+    """
+    统一 FBP 张量形状为 [1, z, y, x]，供网络输入。
+
+    调用方: CTReconDataset.__getitem__
+    """
     fbp = fbp.float()
     if fbp.dim() == 5 and fbp.shape[0] == 1:
         fbp = fbp.squeeze(0)
@@ -48,16 +82,32 @@ def _normalize_fbp_shape(fbp):
 
 class CTReconDataset(Dataset):
     """
-    Multi-patient CT dataset for 3DGR-Network training.
+    多病例 CT 重建数据集，供 3DGR-Network 训练与验证使用。
 
-    Expects precomputed .pt files from scripts/precompute_projections.py:
-        {case_id}.pt -> sinogram, fbp, gt_volume, grid, patient_id
-        Volume layout [z, y, x]; grid last dim [z, y, x]
-        Optional range metadata: sinogram_min/max, fbp_min/max, gt_volume_min/max
-        fbp is stored min-max normalized to [0, 1] when fbp_normalized=True
+    主要属性:
+      - precomputed_dir: 预计算 .pt 文件目录
+      - files: 当前 split 对应的 .pt 路径列表
+
+    主要方法:
+      - __getitem__: 返回 sinogram、fbp、gt_volume、grid、patient_id
+      - __len__: 样本数量
+
+    期望 .pt 格式（由 scripts/precompute_projections.py 生成）:
+      {case_id}.pt → sinogram, fbp, gt_volume, grid, patient_id
+      体布局 [z, y, x]；grid 末维 [z, y, x]
+      可选范围元数据: sinogram_min/max, fbp_min/max, gt_volume_min/max
+      fbp 在 fbp_normalized=True 时已 min-max 归一化到 [0, 1]
+
+    被调用方: train_predictor.main（train/val DataLoader）
     """
 
     def __init__(self, precomputed_dir, split='train', split_lists=None):
+        """
+        Args:
+            precomputed_dir: 预计算 .pt 目录
+            split: 'train' / 'val' / 'test'
+            split_lists: manifest 中的 splits 字典，按 case id 过滤文件
+        """
         self.precomputed_dir = precomputed_dir
         if split_lists is not None:
             ids = split_lists.get(split, [])
@@ -72,9 +122,18 @@ class CTReconDataset(Dataset):
             )
 
     def __len__(self):
+        """返回当前 split 样本数。调用方: DataLoader。"""
         return len(self.files)
 
     def __getitem__(self, idx):
+        """
+        加载单个预计算样本。
+
+        Returns:
+            dict: sinogram, fbp, gt_volume, grid, patient_id
+
+        调用方: train_predictor DataLoader 迭代
+        """
         try:
             data = torch.load(self.files[idx], map_location='cpu', weights_only=False)
         except TypeError:
@@ -92,6 +151,14 @@ class CTReconDataset(Dataset):
 
 
 def collate_ct_batch(batch):
+    """
+    将 CTReconDataset 样本列表堆叠为 batch 张量。
+
+    Returns:
+        sinogram, fbp, gt_volume, grid, patient_ids
+
+    调用方: train_predictor.main（DataLoader collate_fn）
+    """
     sinogram = torch.stack([b['sinogram'] for b in batch], dim=0)
     fbp = torch.stack([b['fbp'] for b in batch], dim=0)
     gt_volume = torch.stack([b['gt_volume'] for b in batch], dim=0)

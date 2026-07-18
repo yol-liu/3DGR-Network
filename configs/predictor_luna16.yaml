@@ -3,25 +3,30 @@
 # Prepare: python scripts/prepare_luna16.py
 # Precompute: python scripts/precompute_projections.py --config configs/predictor_luna16.yaml --force
 # Train: python train_predictor.py --config configs/predictor_luna16.yaml
+#
+# num_proj / num_views 分工:
+#   - 本文件 num_proj: precompute 稠密视角数（写入 .pt sinogram）
+#   - data/luna16_manifest.yaml num_views: 训练时从稠密视角均匀采样的子集数，
+#     并据此建 sparse projector / 重算 FBP
 
-network: network_all_0620
+network: network_0715
 experiment: luna16_network
 
 luna_root: /data/LUNA16
-manifest_path: /opt/workspace/pyct/3DGR-CT/3DGR-Network/data/luna16_manifest.yaml
+manifest_path: /opt/workspace/pyct/3DGR-CT/3DGR-Network-256/data/luna16_manifest.yaml
 data_root: /data/LUNA16/process_data/luna16_npz
-precomputed_dir: /data/LUNA16/process_data/luna16_precomputed
+precomputed_dir: /data/LUNA16/process_data/luna16_precomputed_256_3
 vis_gaussian_max_per_epoch: 10
 
-img_size: [100, 128, 128]  # [z, y, x]
-num_slices: 100
+img_size: [256, 256, 256]  # [z, y, x]
+num_slices: 256
 hu_window: [-1000, 400]
 
-num_proj: 80
-proj_size: [192, 576]
+num_proj: 80  # precompute 稠密视角；训练子集见 manifest.num_views
+proj_size: [384, 1152]  # 相对 128³ 的 [192,576] 按 2× 缩放
 
-num_gaussian: 1638400  # 100*128*128，与 enc1 输出一致
-gaussian_grid_size: [100, 128, 128]
+num_gaussian: 16777216  # 256*256*256，与 enc1 输出一致
+gaussian_grid_size: [256, 256, 256]
 unet_dec_channels: 256
 unet_output_level: enc1  # enc2 为半分辨率 50×64×64，显存不足时可改回
 ini_sigma: 0.08
@@ -32,21 +37,22 @@ volume_compare_mode: clamp  # pred/GT 均按 HU 窗 [0,1] 比较，不做 pred m
 batch_size: 1
 num_workers: 8
 
-lr: 0.00003
-lr_min: 0.000001
+lr: 0.0001
+lr_min: 0.00001
 cosine_lr: true
 grad_clip_norm: 1.0
 weight_decay: 0.00001
-num_epochs: 30
+num_epochs: 100
 
+proj_weight: 1.0
 vol_weight: 1.0
-tv_weight: 0.1
+tv_weight: 0.05
 
 display_image_num: 8
 vis_gaussians: true
 vis_gaussian_ellipsoid_topk: 200
 use_wandb: true
-wandb_project: 3DGR-Network-LUNA16
+wandb_project: 3DGR-Network-LUNA16-256
 wandb_log_every: 1
 
 splits:

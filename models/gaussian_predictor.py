@@ -1,15 +1,33 @@
-"""FBP 体 → 3D UNet → 稠密 Gaussian 参数预测（dec0 enc1 或 dec2 半分辨率）。"""
+"""
+FBP 体 → 3D UNet → 稠密 3D Gaussian 参数预测网络。
 
+主要功能：
+  - 3D UNet 从归一化 FBP 提取多尺度特征
+  - 1×1×1 卷积头输出每体素 11 维 Gaussian 参数（xyz 偏移、强度、尺度、旋转）
+  - 支持 enc1 全分辨率或 enc2 半分辨率输出
+
+被调用方：
+  - train_predictor.py（训练 CTGaussianPredictor）
+  - infer_ct_recon.py（加载 checkpoint 推理）
+"""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from gs_utils.general_utils import inverse_sigmoid
 
+# 每个 Gaussian 的参数通道数：xyz(3) + intensity(1) + scaling(3) + rotation(4)
 GAUSSIAN_PARAM_CHANNELS = 11
 
 
 class ConvBlock3d(nn.Module):
-    """3D 卷积块：Conv3d + GroupNorm + ReLU ×2。"""
+    """
+    3D 卷积块：Conv3d + GroupNorm + ReLU ×2。
+
+    主要属性:
+      - block: nn.Sequential 卷积模块
+
+    被调用方: FBPUNet3D（编码器/解码器各层）
+    """
 
     def __init__(self, in_ch, out_ch):
         super().__init__()
@@ -23,6 +41,7 @@ class ConvBlock3d(nn.Module):
         )
 
     def forward(self, x):
+        """前向传播。调用方: FBPUNet3D.forward。"""
         return self.block(x)
 
 
@@ -30,7 +49,15 @@ class FBPUNet3D(nn.Module):
     """
     3D UNet：enc1 全分辨率 → enc2/enc3/bottleneck 下采样 → dec1/dec2/(dec0) 上采样。
 
-    dec2 通道默认 256；可选 dec0 上采样至 enc1 全分辨率。
+    主要属性:
+      - output_level: 'enc1'（全分辨率）或 'enc2'（半分辨率）
+      - dec_channels: 解码器输出通道数，默认 256
+      - enc1~enc3, bottleneck, dec1~dec2, dec0: 各层 ConvBlock3d
+
+    主要方法:
+      - forward: 输入 FBP [B,1,z,y,x]，返回 UNet 特征图
+
+    被调用方: CTGaussianPredictor（self.unet）
     """
 
     def __init__(self, in_ch=1, dec_channels=256, output_level='enc1'):
@@ -50,6 +77,11 @@ class FBPUNet3D(nn.Module):
         self.dec0 = ConvBlock3d(dec_channels + 64, dec_channels)
 
     def forward(self, x):
+        """
+        UNet 前向：skip connection 上采样。
+
+        调用方: CTGaussianPredictor.forward
+        """
         e1 = self.enc1(x)
         e2 = self.enc2(self.pool(e1))
         e3 = self.enc3(self.pool(e2))
@@ -69,7 +101,14 @@ class FBPUNet3D(nn.Module):
 
 
 class GaussianParamHead3d(nn.Module):
-    """1×1×1 卷积头：UNet 特征 → 11 维 Gaussian 参数。"""
+    """
+    1×1×1 卷积头：UNet 特征 → 11 维 Gaussian 参数字典分量。
+
+    主要属性:
+      - conv: 输出 GAUSSIAN_PARAM_CHANNELS 通道的 Conv3d
+
+    被调用方: CTGaussianPredictor（self.head）
+    """
 
     def __init__(self, in_ch=256, ini_sigma=0.01, ini_intensity=0.04):
         super().__init__()
@@ -77,6 +116,7 @@ class GaussianParamHead3d(nn.Module):
         self._init_bias(ini_sigma, ini_intensity)
 
     def _init_bias(self, ini_sigma, ini_intensity):
+        """偏置初始化：强度/尺度/旋转设为合理初值。调用方: __init__。"""
         with torch.no_grad():
             self.conv.weight.zero_()
             self.conv.bias.zero_()
@@ -85,11 +125,18 @@ class GaussianParamHead3d(nn.Module):
             self.conv.bias[7] = 1.0
 
     def forward(self, x):
+        """输出 raw 参数 [B, 11, z, y, x]。调用方: CTGaussianPredictor.forward。"""
         return self.conv(x)
 
 
 def gaussian_grid_for_output_level(img_size, output_level='enc1'):
-    """根据 UNet 输出尺度推导 Gaussian 网格大小。"""
+    """
+    根据 UNet 输出尺度推导 Gaussian 网格大小 [z, y, x]。
+
+    enc1 → 与 img_size 相同；enc2 → 各维减半。
+
+    调用方: train_predictor.main、infer_ct_recon.main（配置 gaussian_grid_size）
+    """
     if output_level == 'enc1':
         return tuple(img_size)
     if output_level == 'enc2':
@@ -99,9 +146,19 @@ def gaussian_grid_for_output_level(img_size, output_level='enc1'):
 
 class CTGaussianPredictor(nn.Module):
     """
-    FBP [B,1,z,y,x] → UNet → 稠密 Gaussian，各 11 维参数。
+    端到端预测器：FBP [B,1,z,y,x] → 稠密 3D Gaussian 参数。
 
-    输出 dict：xyz, intensity, scaling, rotation。
+    主要属性:
+      - gaussian_grid_size: Gaussian 网格尺寸 [z, y, x]
+      - num_gaussians: 网格体素总数
+      - unet: FBPUNet3D 骨干
+      - head: GaussianParamHead3d 参数头
+      - last_forward_metrics: 最近一次 forward 的统计指标
+
+    主要方法:
+      - forward: 返回 list[dict]，每项含 xyz、intensity、scaling、rotation
+
+    被调用方: train_predictor.py、infer_ct_recon.py
     """
 
     def __init__(
@@ -136,7 +193,11 @@ class CTGaussianPredictor(nn.Module):
 
     @staticmethod
     def _build_grid_xyz(grid_size):
-        """网格中心归一化坐标 [N, 3]，顺序 [z, y, x]。"""
+        """
+        构建网格中心归一化坐标 [N, 3]，顺序 [z, y, x]。
+
+        调用方: CTGaussianPredictor.__init__
+        """
         d, h, w = grid_size
         zz = torch.linspace(0.0, 1.0, d)
         yy = torch.linspace(0.0, 1.0, h)
@@ -145,6 +206,11 @@ class CTGaussianPredictor(nn.Module):
         return torch.stack([z, y, x], dim=-1).reshape(-1, 3)
 
     def _apply_network_output(self, raw, batch_size):
+        """
+        将网络 raw 输出解码为 Gaussian 参数字典（xyz 加小偏移并 clamp）。
+
+        调用方: CTGaussianPredictor.forward
+        """
         grid_xyz = self._grid_xyz.to(raw.device, dtype=raw.dtype)
         xyz = (grid_xyz.unsqueeze(0).expand(batch_size, -1, -1)
                + 0.02 * torch.tanh(raw[..., 0:3])).clamp(0.0, 1.0)
@@ -157,11 +223,17 @@ class CTGaussianPredictor(nn.Module):
 
     def forward(self, fbp, img_size=None):
         """
+        前向推理：FBP → UNet → 参数头 → 逐样本 Gaussian dict。
+
         Args:
             fbp: [B, 1, z, y, x] 归一化 FBP
             img_size: 保留兼容，未使用
         Returns:
-            list[dict] 长度 B
+            list[dict] 长度 B，每项含 xyz/intensity/scaling/rotation
+
+        调用方:
+          - train_predictor.predict_volumes
+          - infer_ct_recon.main
         """
         del img_size
         feat = self.unet(fbp)

@@ -1,11 +1,15 @@
 """
-Prepare LUNA16 for 3DGR-Network.
+LUNA16 数据预处理：mhd/raw → npz + manifest。
 
-Steps:
-  1. Read .mhd/.raw from /data/LUNA16/subset*
-  2. Extract center 100 slices, resize XY to 128x128, normalize HU
-  3. Save {case_id}.npz under data/luna16_npz/
-  4. Write data/luna16_manifest.yaml (subset0-7 train, subset8 val, subset9 test)
+主要功能：
+  1. 读取 /data/LUNA16/subset* 下的 .mhd/.raw 体数据
+  2. 提取中心切片、XY 重采样至目标尺寸、HU 窗宽归一化
+  3. 保存 {case_id}.npz 到 data/luna16_npz/
+  4. 生成 data/luna16_manifest.yaml（subset0-7 训练，subset8 验证，subset9 测试）
+
+被调用方：
+  - 命令行: python scripts/prepare_luna16.py
+  - 下游: scripts/precompute_projections.py（读取 manifest 与 npz）
 
 Usage:
   python scripts/prepare_luna16.py
@@ -31,6 +35,13 @@ from datasets.luna16_io import (
 
 
 def assign_split(subset_name):
+    """
+    按 LUNA16 subset 编号分配 train/val/test。
+
+    subset0-7 → train，subset8 → val，subset9 → test。
+
+    调用方: main 转换循环
+    """
     idx = subset_split_name(subset_name)
     if idx <= 7:
         return 'train'
@@ -42,12 +53,24 @@ def assign_split(subset_name):
 
 
 def compute_proj_size(img_size, ref_size=(512, 512), ref_proj=(769, 2304)):
-    """Scale detector size proportionally to XY resolution."""
+    """
+    按 XY 分辨率相对 512 的比例缩放探测器尺寸。
+
+    调用方: main（写入 manifest proj_size）
+    """
     scale = img_size[1] / ref_size[0]
     return [max(32, int(ref_proj[0] * scale)), max(32, int(ref_proj[1] * scale))]
 
 
 def convert_one(case, out_dir, img_size, num_slices, hu_min, hu_max, skip_existing):
+    """
+    转换单个 LUNA16 病例为 npz。
+
+    Returns:
+        (out_path, shape) 或 skip 时 (out_path, None)
+
+    调用方: main
+    """
     out_path = os.path.join(out_dir, f"{case['id']}.npz")
     if skip_existing and os.path.isfile(out_path):
         return out_path, None
@@ -72,6 +95,11 @@ def convert_one(case, out_dir, img_size, num_slices, hu_min, hu_max, skip_existi
 
 
 def main():
+    """
+    批量转换 LUNA16 并写出 manifest YAML。
+
+    命令行入口: python scripts/prepare_luna16.py
+    """
     parser = argparse.ArgumentParser(description='Prepare LUNA16 npz + manifest for 3DGR-Network')
     parser.add_argument('--luna_root', type=str, default='/data/LUNA16')
     parser.add_argument('--output_dir', type=str, default=os.path.join(ROOT, 'data/luna16_npz'))
@@ -126,7 +154,8 @@ def main():
         'img_size': img_size,
         'num_slices': args.num_slices,
         'hu_window': [args.hu_min, args.hu_max],
-        'num_proj': 20,
+        # 训练稀疏视角数；稠密 precompute 视角由 configs/*.yaml 的 num_proj 决定
+        'num_views': 10,
         'proj_size': proj_size,
         'splits': splits,
         'cases': case_entries,

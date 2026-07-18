@@ -10,7 +10,8 @@ num_slices: 100
 hu_window:
 - -1000.0
 - 400.0
-num_proj: 80
+# 训练稀疏视角数（稠密 precompute 见 configs 中 num_proj）
+num_views: 10
 proj_size:
 - 192
 - 576
