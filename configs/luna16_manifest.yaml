@@ -1,15 +1,16 @@
 experiment: luna16_network
 luna_root: /data/LUNA16
 data_root: /data/LUNA16/process_data/luna16_npz
-precomputed_dir: /data/LUNA16/process_data/luna16_precomputed
+precomputed_dir: /data/LUNA16/process_data/luna16_precomputed_128
 img_size:
-- 100
 - 128
 - 128
-num_slices: 100
+- 128
+num_slices: 128
 hu_window:
 - -1000.0
 - 400.0
+# 稠密 sinogram 视角数（须与 precomputed_dir 下 .pt 一致）；训练子集见 predictor yaml 的 num_views
 num_proj: 80
 proj_size:
 - 192

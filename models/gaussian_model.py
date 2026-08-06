@@ -1,23 +1,61 @@
-import torch
-import numpy as np
-from gs_utils.general_utils import inverse_sigmoid, get_expon_lr_func, build_rotation
-from torch import nn
-import os
-from plyfile import PlyData, PlyElement
-# from simple_knn._C import distCUDA2
-from gs_utils.general_utils import strip_symmetric, build_scaling_rotation, build_rotation
-import time
-import torch.nn.functional as F
+"""3D 高斯场景表示：FBP/网络初始化、训练期致密化剪枝、体素栅格采样与强度合成。"""
 
-import sys
+import torch
+import torch.nn.functional as F
+from torch import nn
 
 from gs_utils.Compute_intensity import compute_intensity
-from models.gaussian_utils import build_inv_covariance, pack_gaussian_tensors
+from gs_utils.general_utils import (
+    build_rotation,
+    build_scaling_rotation,
+    get_expon_lr_func,
+    inverse_sigmoid,
+)
+
+
+def build_inv_covariance(scaling, rotation):
+    """由 scaling 与 rotation 构建 3D 逆协方差矩阵，供 intensity 合成使用。
+
+    Args:
+        scaling: 激活后的各向异性尺度 ``[N, 3]``。
+        rotation: 单位四元数 ``[N, 4]``。
+
+    Returns:
+        Tensor: 逆协方差 ``[N, 3, 3]``。
+    """
+    scaling_inv_squared = 1.0 / (scaling ** 2 + 1e-8)
+    s_inv = torch.diag_embed(scaling_inv_squared)
+    r = build_rotation(rotation)
+    return torch.matmul(r, torch.matmul(s_inv, r.transpose(1, 2)))
+
+
+def pack_gaussian_tensors(xyz, intensity, scaling, rotation):
+    """对 Gaussian 参数施加激活函数，得到可用于 voxelize 的张量。
+
+    Args:
+        xyz: 归一化中心坐标 ``[N, 3]``（原样返回）。
+        intensity: 强度 logit ``[N, 1]``，经 sigmoid 激活。
+        scaling: 尺度 log ``[N, 3]``，经 exp 激活。
+        rotation: 四元数 ``[N, 4]``，经 L2 归一化。
+
+    Returns:
+        tuple: ``(xyz, intensity, scaling, rotation)`` 激活后的四元组。
+    """
+    intensity = torch.sigmoid(intensity)
+    scaling = torch.exp(scaling)
+    rotation = F.normalize(rotation, dim=-1)
+    return xyz, intensity, scaling, rotation
 
 
 class GaussianModel:
+    """3D 高斯参数化体素重建模型。
+
+    维护可学习的中心位置、强度、尺度与旋转，支持从 FBP 梯度采样或网络预测初始化，
+    训练过程中通过 clone/split 致密化与低强度/过小尺度剪枝，并在规则网格上合成体素强度。
+    """
 
     def setup_functions(self):
+        """注册 scaling、intensity、rotation 的激活函数及协方差构建闭包。"""
         def build_covariance_from_scaling_rotation(scaling, scaling_modifier, rotation):
             L = build_scaling_rotation(scaling_modifier * scaling, rotation)
             actual_covariance = L @ L.transpose(1, 2)
@@ -36,6 +74,7 @@ class GaussianModel:
     
 
     def __init__(self):
+        """初始化空高斯集合与优化器占位，并调用 ``setup_functions``。"""
         self._xyz = torch.empty(0)
         self._scaling = torch.empty(0)
         self._rotation = torch.empty(0)
@@ -46,6 +85,11 @@ class GaussianModel:
         self.setup_functions()
 
     def capture(self):
+        """捕获当前模型状态，供 checkpoint 序列化。
+
+        Returns:
+            tuple: ``(_xyz, _scaling, _rotation, _intensity, optimizer.state_dict(), spatial_lr_scale)``
+        """
         return (
             self._xyz,
             self._scaling,
@@ -56,6 +100,12 @@ class GaussianModel:
         )
     
     def restore(self, model_args, training_args):
+        """从 ``capture`` 返回值恢复参数并重建优化器。
+
+        Args:
+            model_args: ``capture()`` 返回的元组。
+            training_args: 训练超参对象，用于 ``training_setup``。
+        """
         (
         self._xyz, 
         self._scaling,
@@ -68,26 +118,40 @@ class GaussianModel:
 
     @property
     def get_scaling(self):
+        """激活后的各向异性尺度 ``[N, 3]``（``exp(_scaling)``）。"""
         return self._scaling_activation(self._scaling)
     
     @property
     def get_rotation(self):
+        """单位四元数旋转 ``[N, 4]``（对 ``_rotation`` 做 L2 归一化）。"""
         return self.rotation_activation(self._rotation)
     
     @property
     def get_xyz(self):
+        """高斯中心归一化坐标 ``[N, 3]``，顺序 ``[z, y, x]``，取值约 ``[0, 1]``。"""
         return self._xyz
     
     @property
     def get_intensity(self):
+        """激活后的强度 ``[N, 1]``（``sigmoid(_intensity)``）。"""
         return self.intensity_activation(self._intensity)
     
     @property
     def get_covariance(self, scaling_modifier=1):
+        """由尺度与旋转构建的协方差矩阵 ``[N, 3, 3]``。
+
+        Args:
+            scaling_modifier: 尺度全局缩放因子，默认 1。
+        """
         return self.covariance_activation(self.get_scaling, scaling_modifier, self.get_rotation)
 
     @property
     def get_inv_covariance(self, scaling_modifier=1):
+        """由尺度与旋转解析得到的逆协方差 ``[N, 3, 3]``，供强度 CUDA 核使用。
+
+        Args:
+            scaling_modifier: 尺度全局缩放因子，默认 1。
+        """
         scaling = self.get_scaling
         rotation = self.get_rotation
         scaling_inv_squared = 1.0 / (scaling * scaling_modifier) ** 2
@@ -100,6 +164,20 @@ class GaussianModel:
     def create_from_fbp(self, fbp_image, air_threshold=0.05, ini_intensity=0.04, ini_sigma=0.01, spatial_lr_scale=1, num_samples=150000, 
                                 start = 0.15,
                                 ):
+        """从 FBP 体梯度显著区域采样初始化高斯点。
+
+        在 FBP 梯度幅值 Top-K 体素处放置高斯，强度与邻域密度自适应初始尺度，
+        旋转初始化为单位四元数。
+
+        Args:
+            fbp_image: FBP 重建 ``[B, D, H, W, 1]``（仅使用 batch 0 逻辑）。
+            air_threshold: 空气 HU 阈值，低于此值的体素置零。
+            ini_intensity: 强度初值缩放系数。
+            ini_sigma: 基础尺度（随邻域点数反比调整）。
+            spatial_lr_scale: 位置学习率空间缩放。
+            num_samples: 采样高斯数量。
+            start: 跳过梯度 Top 的前若干比例体素（避免边界噪声）。
+        """
         self.spatial_lr_scale = spatial_lr_scale
         bs, D, H, W, _ = fbp_image.shape 
         start = int(start * D * H * W)
@@ -157,6 +235,11 @@ class GaussianModel:
     
     
     def training_setup(self, training_args):
+        """配置 Adam 优化器与各参数组学习率调度。
+
+        Args:
+            training_args: 含 ``percent_dense``、各 ``*_lr`` 及位置 LR 调度参数的对象。
+        """
         self.percent_dense = training_args.percent_dense
 
         l = [
@@ -174,7 +257,14 @@ class GaussianModel:
 
 
     def update_learning_rate(self, iteration):
-        ''' Learning rate scheduling per step '''
+        """按迭代步更新 xyz 参数组指数衰减学习率。
+
+        Args:
+            iteration: 当前训练步数。
+
+        Returns:
+            float | None: 更新后的 xyz 学习率；若无 xyz 组则 ``None``。
+        """
         for param_group in self.optimizer.param_groups:
             if param_group["name"] == "xyz":
                 lr = self.xyz_scheduler_args(iteration)
@@ -182,6 +272,11 @@ class GaussianModel:
                 return lr
 
     def construct_list_of_attributes(self):
+        """构建 PLY 导出用的顶点属性名列表。
+
+        Returns:
+            list[str]: 含坐标、法线占位、强度、尺度与旋转分量名称。
+        """
         l = ['x', 'y', 'z', 'nx', 'ny', 'nz']
         l.append('intensity')
         for i in range(self._scaling.shape[1]):
@@ -192,6 +287,15 @@ class GaussianModel:
 
 
     def replace_tensor_to_optimizer(self, tensor, name):
+        """替换指定参数组张量并重置 Adam 一阶/二阶动量。
+
+        Args:
+            tensor: 新的参数张量。
+            name: 参数组名称（``xyz`` / ``intensity`` / ``scaling`` / ``rotation``）。
+
+        Returns:
+            dict: 名称到更新后 ``nn.Parameter`` 的映射。
+        """
         optimizable_tensors = {}
         for group in self.optimizer.param_groups:
             if group["name"] == name:
@@ -207,6 +311,14 @@ class GaussianModel:
         return optimizable_tensors
 
     def _prune_optimizer(self, mask):
+        """按布尔掩码裁剪各参数组及其优化器状态。
+
+        Args:
+            mask: 保留点为 ``True`` 的一维布尔张量 ``[N]``。
+
+        Returns:
+            dict: 裁剪后各参数组名称到 ``nn.Parameter`` 的映射。
+        """
         optimizable_tensors = {}
         for group in self.optimizer.param_groups:
             stored_state = self.optimizer.state.get(group['params'][0], None)
@@ -225,6 +337,11 @@ class GaussianModel:
         return optimizable_tensors
 
     def prune_points(self, mask):
+        """删除 ``mask`` 为 ``True`` 的高斯点并同步优化器。
+
+        Args:
+            mask: 待删除点为 ``True`` 的布尔掩码 ``[N]``。
+        """
         valid_points_mask = ~mask
         optimizable_tensors = self._prune_optimizer(valid_points_mask)
 
@@ -236,6 +353,14 @@ class GaussianModel:
 
 
     def cat_tensors_to_optimizer(self, tensors_dict):
+        """将新高斯参数拼接到各优化器参数组末尾并重置扩展部分的动量。
+
+        Args:
+            tensors_dict: 键为参数组名、值为待拼接张量的字典。
+
+        Returns:
+            dict: 拼接后各参数组名称到 ``nn.Parameter`` 的映射。
+        """
         optimizable_tensors = {}
         for group in self.optimizer.param_groups:
             assert len(group["params"]) == 1
@@ -257,6 +382,14 @@ class GaussianModel:
         return optimizable_tensors
 
     def densification_postfix(self, new_xyz, new_intensities, new_scaling, new_rotation):
+        """致密化后将新高斯追加到模型并更新内部参数引用。
+
+        Args:
+            new_xyz: 新高斯中心 ``[M, 3]``（未激活坐标）。
+            new_intensities: 新强度 logit ``[M, 1]``。
+            new_scaling: 新尺度 log ``[M, 3]``。
+            new_rotation: 新旋转四元数 ``[M, 4]``。
+        """
         d = {"xyz": new_xyz,
         "intensity": new_intensities,
         "scaling": new_scaling,
@@ -271,6 +404,14 @@ class GaussianModel:
 
 
     def densify_and_split(self, grads, grad_threshold, scene_extent, N=2):
+        """对大尺度高梯度点进行高斯分裂：采样偏移子点并缩小父点尺度。
+
+        Args:
+            grads: 位置梯度范数 ``[N, 1]`` 或兼容形状。
+            grad_threshold: 触发分裂的梯度阈值。
+            scene_extent: 场景尺度，与 ``percent_dense`` 联合判定大尺度。
+            N: 每个选中点分裂出的子点数量，默认 2。
+        """
         n_init_points = self.get_xyz.shape[0]
         # Extract points that satisfy the gradient condition
         padded_grad = torch.zeros((n_init_points), device="cuda")
@@ -294,6 +435,13 @@ class GaussianModel:
         self.prune_points(prune_filter)
 
     def densify_and_clone(self, grads, grad_threshold, scene_extent):
+        """对小尺度高梯度点进行克隆：复制参数并将原点半强度。
+
+        Args:
+            grads: 位置梯度 ``[N, 3]`` 或兼容形状。
+            grad_threshold: 触发克隆的梯度范数阈值。
+            scene_extent: 场景尺度，与 ``percent_dense`` 联合判定小尺度。
+        """
         # Extract points that satisfy the gradient condition
         selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
         selected_pts_mask = torch.logical_and(selected_pts_mask,
@@ -312,6 +460,13 @@ class GaussianModel:
         self.densification_postfix(new_xyz, new_intensity, new_scaling, new_rotation)
 
     def densify_and_prune(self, max_grad, min_intensity, sigma_extent):
+        """执行 clone + split 致密化，并剪枝低强度或过小尺度的高斯。
+
+        Args:
+            max_grad: 致密化梯度阈值。
+            min_intensity: 强度下限，低于此值的点被删除。
+            sigma_extent: 场景尺度，传入 clone/split 判定。
+        """
         grads = torch.norm(self._xyz.grad, dim=-1, keepdim=True)
 
         self.densify_and_clone(grads, max_grad, sigma_extent)
@@ -329,6 +484,14 @@ class GaussianModel:
 
     
     def grid_sample(self, grid):
+        """在规则体素网格上合成所有高斯的叠加强度。
+
+        Args:
+            grid: 采样网格归一化坐标 ``[B, z, y, x, 3]``。
+
+        Returns:
+            Tensor: 合成强度体 ``[B, z, y, x, 1]``（经 ``compute_intensity`` CUDA 核）。
+        """
         # grid: [batchsize, z, y, x, 3]
         grid_shape = grid.shape
         #intensity_grid = torch.empty(grid_shape, device="cuda")
@@ -339,6 +502,18 @@ class GaussianModel:
         return intensity_grid
 
     def compute_intensity(self, gaussian_centers, grid_point, intensity, inv_covariance, scaling):
+        """调用 CUDA 核在网格点上累加各高斯贡献强度（可微）。
+
+        Args:
+            gaussian_centers: 高斯中心 ``[N, 3]``。
+            grid_point: 网格点 ``[1, z, y, x, 1, 3]``。
+            intensity: 激活强度 ``[N, 1]``。
+            inv_covariance: 逆协方差 ``[N, 3, 3]``。
+            scaling: 激活尺度 ``[N, 3]``。
+
+        Returns:
+            Tensor: 强度栅格 ``[1, z, y, x, 1]``。
+        """
         # grid_point: [1, z, y, x, 1, 3]
         z, y, x = grid_point.shape[1:4]
         # Initialize intensity_grid outside the loop
@@ -358,15 +533,17 @@ class GaussianModel:
 
     @staticmethod
     def voxelize(xyz, intensity, scaling, rotation, grid):
-        """
-        Differentiable voxelization for network training (no nn.Parameter).
+        """可微体素化：将网络输出的高斯参数栅格化为强度体（无 ``nn.Parameter``）。
 
         Args:
-            xyz: [N, 3] normalized coordinates
-            intensity, scaling, rotation: activated tensors [N, C]
-            grid: [1, z, y, x, 3]
+            xyz: 归一化中心坐标 ``[N, 3]``。
+            intensity: 强度 logit ``[N, 1]``（内部 sigmoid 激活）。
+            scaling: 尺度 log ``[N, 3]``（内部 exp 激活）。
+            rotation: 四元数 ``[N, 4]``（内部 L2 归一化）。
+            grid: 采样网格 ``[1, z, y, x, 3]``。
+
         Returns:
-            volume: [1, z, y, x, 1]
+            Tensor: 合成体 ``[1, z, y, x, 1]``。
         """
         xyz, intensity, scaling, rotation = pack_gaussian_tensors(xyz, intensity, scaling, rotation)
         inv_cov = build_inv_covariance(scaling, rotation)
@@ -384,9 +561,14 @@ class GaussianModel:
             intensity_grid.contiguous(),
         )
         return intensity_grid
-
     def create_from_network(self, pred_dict, spatial_lr_scale=1, trainable=True):
-        """Initialize Gaussians from network predictions."""
+        """从网络预测字典初始化高斯参数。
+
+        Args:
+            pred_dict: 含 ``xyz``、``intensity``、``scaling``、``rotation`` 键的字典。
+            spatial_lr_scale: 位置学习率空间缩放。
+            trainable: 为 ``True`` 时包装为 ``nn.Parameter`` 以参与优化。
+        """
         self.spatial_lr_scale = spatial_lr_scale
         xyz = pred_dict['xyz']
         intensity = pred_dict['intensity']
@@ -403,5 +585,6 @@ class GaussianModel:
             self._intensity = intensity
             self._scaling = scaling
             self._rotation = rotation
+
 
 

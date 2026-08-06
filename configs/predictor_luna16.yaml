@@ -1,54 +1,67 @@
-# 3DGR-Network on LUNA16
+# 3DGR-Network-128 训练配置（UNet → 3D Gaussian）
 # subset0-7: train | subset8: val | subset9: test
-# Prepare: python scripts/prepare_luna16.py
-# Precompute: python scripts/precompute_projections.py --config configs/predictor_luna16.yaml --force
+#
 # Train: python train_predictor.py --config configs/predictor_luna16.yaml
+#
+# 视角分工:
+#   - manifest 的 num_proj: 稠密 .pt sinogram 视角数
+#   - 本文件 num_views: 训练采样视角数；若 < num_proj，则均匀选视角并重算稀疏 FBP
+# merge_manifest 会覆盖 data_root / precomputed_dir / img_size / proj_size /
+# num_proj / splits，但不会覆盖本文件的 num_views。
 
-network: network_all_0620
+network: network_0805_20
 experiment: luna16_network
 
-luna_root: /data/LUNA16
-manifest_path: /opt/workspace/pyct/3DGR-CT/3DGR-Network/data/luna16_manifest.yaml
-data_root: /data/LUNA16/process_data/luna16_npz
-precomputed_dir: /data/LUNA16/process_data/luna16_precomputed
-vis_gaussian_max_per_epoch: 10
+# 数据（训练读 manifest.precomputed_dir 下的 .pt）
+manifest_path: /opt/workspace/pyct/3DGR-CT/3DGR-Network-128/configs/luna16_manifest_smoke.yaml
 
-img_size: [100, 128, 128]  # [z, y, x]
-num_slices: 100
-hu_window: [-1000, 400]
-
-num_proj: 80
+num_views: 20  # 训练视角；从稠密 num_proj 中均匀采样
 proj_size: [192, 576]
 
-num_gaussian: 1638400  # 100*128*128，与 enc1 输出一致
-gaussian_grid_size: [100, 128, 128]
+# 网络选择：unet（本项目 3D UNet）| splat（SongUNet 残差+注意力，见 predictor_luna16_splat.yaml）
+predictor_type: unet
+
+# 网络（Gaussian；网格随 img_size + unet_output_level 推导）
+# 24GB 上 enc1(128³)+投影反传易 OOM；默认 enc2(64³)。更大显存可改回 enc1
+num_gaussian: 2097152  # 64^3 when enc2; enc1 时为 128^3
+gaussian_grid_size: [128, 128, 128]
 unet_dec_channels: 256
-unet_output_level: enc1  # enc2 为半分辨率 50×64×64，显存不足时可改回
+unet_output_level: enc1  # enc1=全分辨率 128³；enc2=半分辨率 64³（省显存）
+gradient_checkpointing: true
 ini_sigma: 0.08
 ini_intensity: 0.04
-normalize_proj_loss: true
-volume_compare_mode: clamp  # pred/GT 均按 HU 窗 [0,1] 比较，不做 pred max 归一化
+# 位置：free=可移到体素内任意处（初值仍在网格）；residual=有界偏移
+xyz_mode: free
+xyz_offset_scale: 0.5  # 仅 residual 模式：最大偏移（归一化坐标）
+volume_compare_mode: clamp  # pred/GT 均按 HU 窗 [0,1] 比较
 
+# Loss
+normalize_proj_loss: true
+proj_weight: 1.0
+vol_weight: 1.0
+tv_weight: 0.05
+
+# 优化
 batch_size: 1
 num_workers: 8
 
-lr: 0.00003
-lr_min: 0.000001
+lr: 0.0001
+lr_min: 0.00001
 cosine_lr: true
 grad_clip_norm: 1.0
 weight_decay: 0.00001
 num_epochs: 30
 
-vol_weight: 1.0
-tv_weight: 0.1
-
+# 可视化 / 日志
 display_image_num: 8
-vis_gaussians: true
+vis_gaussians: false  # 训练可视化占显存；需要时再开
 vis_gaussian_ellipsoid_topk: 200
+vis_gaussian_max_per_epoch: 10
 use_wandb: true
-wandb_project: 3DGR-Network-LUNA16
+wandb_project: 3DGR-Network-LUNA16-128-08
 wandb_log_every: 1
 
+# 由 manifest 填充；此处占位
 splits:
   train: []
   val: []

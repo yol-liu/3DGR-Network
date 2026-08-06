@@ -1,0 +1,59 @@
+# 3DGR-Network-128 训练配置（SongUNet/Splat → 3D Gaussian）
+# 与 predictor_luna16.yaml 相同数据/损失设定，backbone 换为残差块 + 注意力。
+#
+# Train: python train_predictor.py --config configs/predictor_luna16_splat.yaml
+
+network: network_0806_splat
+experiment: luna16_network_all
+
+manifest_path: /opt/workspace/pyct/3DGR-CT/3DGR-Network-128/configs/luna16_manifest.yaml
+
+num_views: 20
+proj_size: [192, 576]
+
+# 网络选择：unet | splat
+predictor_type: splat
+
+# splat / SongUNet3d（结构对齐 splatter-image）
+gaussian_grid_size: [128, 128, 128]
+splat_model_channels: 64
+splat_channel_mult: [1, 2, 2, 2]
+splat_num_blocks: 2
+splat_attn_resolutions: [16]
+splat_dropout: 0.0
+# splat_feat_channels: 64  # 默认 = splat_model_channels
+gradient_checkpointing: true
+ini_sigma: 0.08
+ini_intensity: 0.04
+xyz_mode: free
+xyz_offset_scale: 0.5
+volume_compare_mode: clamp
+
+# Loss（与 UNet 训练相同）
+normalize_proj_loss: true
+proj_weight: 1.0
+vol_weight: 1.0
+tv_weight: 0.05
+
+batch_size: 1
+num_workers: 8
+
+lr: 0.00003
+lr_min: 0.000005
+cosine_lr: true
+grad_clip_norm: 1.0
+weight_decay: 0.00001
+num_epochs: 30
+
+display_image_num: 8
+vis_gaussians: false
+vis_gaussian_ellipsoid_topk: 200
+vis_gaussian_max_per_epoch: 10
+use_wandb: true
+wandb_project: 3DGR-Network-LUNA16-128-splat
+wandb_log_every: 1
+
+splits:
+  train: []
+  val: []
+  test: []
